@@ -21,3 +21,5 @@ workloads/**/.composed-*.yaml
 
 # Native ai_runtime_task bundle build outputs.
 bundles/ai-runtime-recipes/dist/
+# utils/release/publish.py writes the git bundle here.
+/dist/
