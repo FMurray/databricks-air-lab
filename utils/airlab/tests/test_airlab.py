@@ -21,7 +21,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from utils.airlab import aircli, cli, deps
+from utils.airlab import aircli, cli, deps, jobs
 from utils.airlab import notebook as nb
 from utils.airlab import project as pj
 from utils.airlab.runtime import airlab_runtime as rt
@@ -236,6 +236,16 @@ class RuntimeShimTest(unittest.TestCase):
 
     def test_flat_yaml_fallback(self):
         self.assertEqual(rt._flat_yaml('a: "1"\n# c\nb: two\n  nested: x\n'), {"a": "1", "b": "two"})
+
+    def test_json_parameters_without_pyyaml(self):
+        # The Jobs launcher writes hyperparameters.yaml as indented JSON.
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(json.dumps({"lr": "5e-4", "layers": [64, 32]}, indent=2))
+        try:
+            with mock.patch.dict(sys.modules, {"yaml": None}):   # import yaml -> ImportError
+                self.assertEqual(rt.load_params(f.name), {"lr": "5e-4", "layers": [64, 32]})
+        finally:
+            os.unlink(f.name)
 
 
 # ── project / staging / snapshot ─────────────────────────────────────────────────────────
@@ -505,6 +515,164 @@ class CliFlowTest(Env):
         rc, out, _ = self.cli("check", "ft")
         self.assertEqual(rc, 1)
         self.assertIn("vendor/ isn't built", out)
+
+
+
+# ── airlab job: widgets as Jobs parameters ───────────────────────────────────────────────
+
+FAKE_DBX = r'''#!{python}
+import json, os, sys, tarfile
+args = sys.argv[1:]
+entry = {{"argv": args}}
+if args[:2] == ["fs", "cp"] and args[2].endswith(".tar.gz"):
+    with tarfile.open(args[2]) as tar:
+        entry["members"] = sorted(tar.getnames())
+if args[:2] == ["fs", "cp"] and args[2].endswith(".json"):
+    entry["json"] = json.load(open(args[2]))
+if args[:2] == ["workspace", "import-dir"]:
+    entry["files"] = sorted(os.listdir(args[2]))
+if args[:2] == ["api", "post"]:
+    entry["body"] = json.load(open(args[args.index("--json") + 1][1:]))
+with open(os.environ["FAKE_AIR_LOG"], "a") as f:
+    f.write(json.dumps(entry) + "\n")
+if args[:1] == ["version"]:
+    print("Databricks CLI v1.20.0")
+elif args[:2] == ["current-user", "me"]:
+    print(json.dumps({{"userName": "dev@example.com"}}))
+elif args[:3] == ["api", "post", "/api/2.2/jobs/create"]:
+    print(json.dumps({{"job_id": 4242}}))
+elif args[:2] == ["api", "post"]:
+    print("{{}}")
+'''
+
+JOB_NOTEBOOK = textwrap.dedent('''\
+    # Databricks notebook source
+    dbutils.widgets.text("lr", "2e-4")
+    dbutils.widgets.dropdown("mode", "fast", ["fast", "slow"])
+    dbutils.widgets.text("experiment", "baseline")
+    print(dbutils.widgets.get("lr"), dbutils.widgets.get("mode"), dbutils.widgets.get("experiment"))
+    ''')
+
+
+class JobTest(Env):
+    def setUp(self) -> None:
+        super().setUp()
+        d = self.tmp / "fakebin"
+        d.mkdir()
+        exe = d / "databricks"
+        exe.write_text(FAKE_DBX.format(python=sys.executable))
+        exe.chmod(0o755)
+        os.environ["FAKE_AIR_LOG"] = str(self.tmp / "calls.jsonl")
+        self.use_air(str(exe))
+        (self.tmp / "nb.py").write_text(JOB_NOTEBOOK)
+        rc, _out, err = self.cli("init", "ft", "--from", str(self.tmp / "nb.py"))
+        self.assertEqual(rc, 0, err)
+        self.workload = self.tmp / "projects/ft/workload.yaml"
+        self.workload.write_text(self.workload.read_text().replace(
+            "# usage_policy_name: <your team's usage policy>", "usage_policy_name: team-policy"))
+
+    def calls(self) -> list[dict]:
+        log = self.tmp / "calls.jsonl"
+        return [json.loads(l) for l in log.read_text().splitlines()] if log.is_file() else []
+
+    def job(self, *extra: str) -> tuple[int, str, str]:
+        return self.cli("job", "ft", "-p", "prof", "--volume", "/Volumes/c/s/v/jobs", *extra)
+
+    def test_block_items(self):
+        text = 'parameters:   # widgets\n  lr: "2e-4"   # quoted\n  epochs: 3  # plain\n  q: \'a b\'\nnext: 1\n'
+        self.assertEqual(pj.yaml_block_items(text, "parameters"), {"lr": "2e-4", "epochs": "3", "q": "a b"})
+        self.assertEqual(pj.yaml_block_items(text, "secrets"), {})
+
+    def test_widgets_become_job_parameters(self):
+        # workload.yaml wins over the notebook default; a per-project edit must reach the job.
+        self.workload.write_text(self.workload.read_text().replace('lr: "2e-4"', 'lr: "1e-3"'))
+        rc, out, err = self.job("--cluster-id", "0101-abc")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("created job 4242 (airlab-ft)", out)
+        self.assertIn("widgets as job parameters: lr, mode", out)
+        self.assertIn("experiment", out.split("WARN", 1)[1].splitlines()[0])   # reserved launcher name
+        calls = self.calls()
+        body = next(c["body"] for c in calls if c["argv"][:2] == ["api", "post"])
+        params = {p["name"]: p["default"] for p in body["parameters"]}
+        self.assertEqual((params["lr"], params["mode"]), ("1e-3", "fast"))
+        self.assertEqual(params["workload_parameter_names"], "lr,mode")
+        self.assertEqual(json.loads(params["workload_parameters"]), {"experiment": "baseline"})
+        self.assertEqual(params["experiment"], "ft")                 # the launcher's own widget
+        ws = "/Workspace/Users/dev@example.com/.airlab/jobs/ft"
+        self.assertEqual(params["code_source_path"], "/Volumes/c/s/v/jobs/ft/ft.tar.gz")
+        self.assertEqual(params["jobs_environment_file"], "/Volumes/c/s/v/jobs/ft/jobs-environment.json")
+        self.assertEqual(params["command_path"], f"{ws}/airlab_entry.sh")
+        self.assertEqual(params["mlflow_experiment_directory"], f"{ws}/experiments")
+        self.assertIn(["workspace", "mkdirs", f"{ws}/experiments", "-p", "prof"], [c["argv"] for c in calls])
+        self.assertEqual((params["usage_policy_name"], params["usage_policy_id"]), ("team-policy", ""))
+        self.assertEqual((params["accelerator_type"], params["accelerator_count"]), ("GPU_1xA10", "1"))
+        self.assertEqual(params["timeout_seconds"], "3600")
+        (task,) = body["tasks"]
+        self.assertEqual(task["notebook_task"]["notebook_path"], f"{ws}/tool/run_ai_runtime_job")
+        self.assertEqual((task["existing_cluster_id"], task["max_retries"]), ("0101-abc", 0))
+        # What was uploaded: one enclosing directory in the archive, the base env, the launcher.
+        archive = next(c for c in calls if "members" in c)
+        self.assertEqual(archive["argv"][3], "dbfs:/Volumes/c/s/v/jobs/ft/ft.tar.gz")
+        self.assertIn("ft/main.py", archive["members"])
+        self.assertIn("ft/airlab_runtime.py", archive["members"])
+        self.assertTrue(all(m == "ft" or m.startswith("ft/") for m in archive["members"]))
+        spec = next(c["json"] for c in calls if "json" in c)
+        self.assertEqual(spec, {"base_environment": "workspace-base-environments/databricks_ai_v5",
+                                "dependencies": []})
+        tool = next(c for c in calls if "files" in c)
+        self.assertEqual(tool["files"], ["run_ai_runtime_job.py", "submit_ai_runtime_job.py"])
+        self.assertEqual(tool["argv"][3], f"{ws}/tool")
+        self.assertTrue(all(c["argv"][-2:] == ["-p", "prof"] for c in calls if c["argv"] != ["version"]))
+        self.assertIn('"job_id": 4242', out.split("next:", 1)[1])
+
+    def test_second_deploy_resets_the_same_job(self):
+        self.assertEqual(self.job("--cluster-id", "0101-abc")[0], 0)
+        rc, out, err = self.job("--cluster-id", "0101-abc")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("reset job 4242", out)
+        resets = [c["body"] for c in self.calls() if c["argv"][:3] == ["api", "post", "/api/2.2/jobs/reset"]]
+        self.assertEqual([r["job_id"] for r in resets], [4242])
+        self.assertEqual(resets[0]["new_settings"]["name"], "airlab-ft")
+        # The remembered workspace dir is reused, so the user is not looked up again.
+        self.assertEqual(sum(c["argv"][:2] == ["current-user", "me"] for c in self.calls()), 1)
+
+    def test_dry_run_changes_nothing(self):
+        rc, out, err = self.job("--serverless", "--usage-policy-id", "pol-1", "--nodes", "2",
+                                "--hw", "GPU_8xH100", "--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        settings = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        params = {p["name"]: p["default"] for p in settings["parameters"]}
+        self.assertEqual(settings["usage_policy_id"], "pol-1")
+        self.assertEqual((params["usage_policy_id"], params["usage_policy_name"]), ("pol-1", ""))
+        self.assertEqual((params["accelerator_type"], params["accelerator_count"]), ("GPU_8xH100", "16"))
+        self.assertNotIn("existing_cluster_id", settings["tasks"][0])
+        self.assertEqual([c["argv"] for c in self.calls() if c["argv"] != ["version"]], [])
+        self.assertFalse((self.tmp / "projects/ft/.airlab/job.json").exists())
+
+    def test_rejections(self):
+        rc, _out, err = self.job("--serverless")
+        self.assertEqual(rc, 2)
+        self.assertIn("--serverless needs --usage-policy-id", err)
+        rc, _out, err = self.cli("job", "ft", "--volume", "/tmp/x", "--cluster-id", "c", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("/Volumes/", err)
+        self.workload.write_text(self.workload.read_text().replace("usage_policy_name: team-policy", ""))
+        rc, _out, err = self.job("--cluster-id", "c", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("usage_policy_name", err)
+        self.workload.write_text(self.workload.read_text() + "secrets:\n  AIRLAB_SECRET__ML__HF_TOKEN: ml/hf-token\n")
+        rc, _out, err = self.job("--cluster-id", "c", "--usage-policy-name", "p", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("no secrets channel", err)
+        self.assertEqual([c["argv"] for c in self.calls() if c["argv"] != ["version"]], [])
+
+    def test_failed_upload_stops_before_job_create(self):
+        exe = Path(aircli.flavor()[1])
+        exe.write_text(exe.read_text() + 'if args[:2] == ["fs", "cp"]:\n    sys.exit("PERMISSION_DENIED: no write on volume")\n')
+        rc, _out, err = self.job("--cluster-id", "0101-abc")
+        self.assertEqual(rc, 2)
+        self.assertIn("uploading the code archive failed: PERMISSION_DENIED", err)
+        self.assertFalse(any(c["argv"][:2] == ["api", "post"] for c in self.calls()))
 
 
 if __name__ == "__main__":

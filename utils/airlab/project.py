@@ -197,6 +197,36 @@ def yaml_block_keys(text: str, block: str) -> list[str]:
     return keys
 
 
+def yaml_block_items(text: str, block: str) -> dict[str, str]:
+    """`key: value` pairs of a top-level flat mapping block, values as strings. Quoted values are
+    unquoted (double quotes with JSON escapes, as `airlab init` writes them); comments dropped."""
+    items, inside = {}, False
+    for line in text.splitlines():
+        if re.match(rf"^{re.escape(block)}:\s*(#.*)?$", line):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line and not line[0].isspace() and not line.startswith("#"):
+            break
+        m = re.match(r"^\s+([^\s:#][^:]*):\s*(.*)$", line)
+        if not m:
+            continue
+        key, value = m.group(1).strip().strip("\"'"), m.group(2).strip()
+        if value.startswith('"'):
+            try:
+                value, _end = json.JSONDecoder().raw_decode(value)
+            except ValueError:
+                value = value.strip('"')
+        elif value.startswith("'"):
+            end = value.find("'", 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            value = re.sub(r"\s+#.*$", "", value)
+        items[key] = str(value)
+    return items
+
+
 # ── init ──────────────────────────────────────────────────────────────────────────────────
 
 def init(name: str, notebook_file: Path, accelerator: str = "GPU_1xA10", nodes: int = 1,

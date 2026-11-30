@@ -11,7 +11,7 @@ No live receipt yet. Everything below "Verified locally" was checked on a laptop
 
 ## Verified locally (2026-11-10)
 
-- Unit and flow tests: 24 pass on Python 3.8 and 3.12 (`python3 -m unittest discover -s utils/airlab/tests -t .`),
+- Unit and flow tests (as of 2026-11-10): 24 pass on Python 3.8 and 3.12 (`python3 -m unittest discover -s utils/airlab/tests -t .`),
   including offline vendoring through both uv and pip, and submit → status against fake `air` /
   `databricks` binaries in both spellings.
 - The example notebook (utils/airlab/examples/gpu_smoke_notebook.py) converted, staged and run from its
@@ -48,6 +48,33 @@ Open questions this run answers:
 2. Does `/opt/databricks-environments/databricks-ai/bin/python` exist on env v5 (the entrypoint falls
    back to `python3`)?
 3. Do `%sh` commands (`nvidia-smi`) exist in the container?
+
+## `airlab job`: widgets as Jobs parameters (added 2026-11-30, not run on a workspace)
+
+`./airlab job <name>` joins airlab to the orchestrated launcher
+(../vendored-wheels/orchestrated/create_launcher_job.py): it uploads the staged project as a
+`.tar.gz` plus a no-dependency `jobs-environment.json` to a Volume, the entry script and the
+launcher notebook to the workspace, then creates or resets a one-task launcher job in which every
+notebook widget is a job parameter.
+
+Verified locally only:
+
+- 7 tests against a fake `databricks` binary: job settings, upload contents, reset of the
+  remembered job, `--dry-run` makes no call, rejections, and a failed upload stops before job create.
+- `--dry-run` for the example notebook with Databricks CLI 1.28.0 printed settings with
+  `matrix_size` and `dtype` as job parameters.
+
+Not verified, to settle with the first run:
+
+1. Does `ai_runtime_task` accept a `code_source_path` archive on a Volume? (The e2e receipt in
+   ../wheelhouse-guide-e2e used a Workspace directory that the launcher packaged.)
+2. Does Jobs accept `{"base_environment": "workspace-base-environments/databricks_ai_v5",
+   "dependencies": []}` for the AIR task, with packages coming only from `vendor/`?
+3. Does `airlab_entry.sh`, staged alone in the launch directory, find `main.py` through
+   `$CODE_SOURCE_PATH`, and does the shim read the launcher's JSON `hyperparameters.yaml`?
+4. `databricks api post /api/2.2/jobs/create --json @file`, `fs cp` to `dbfs:/Volumes/...` and
+   `workspace import-dir` for the two launcher files, on the customer's CLI version (1.20).
+5. `accelerator_count` above 1 (multi-node) through the launcher.
 
 ## Receipts
 

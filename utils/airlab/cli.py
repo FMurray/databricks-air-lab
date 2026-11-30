@@ -7,13 +7,15 @@
                        --from-volume /Volumes/...    ...from a classic-cluster wheelhouse build
     airlab check <name> [-p <profile>]               preflight (+ remote dry run with -p)
     airlab run <name> -p <profile> [--hw ..] [--nodes N] [--param k=v] [--confirm-spend] [--watch]
+    airlab job <name> -p <profile> --volume /Volumes/... --cluster-id <id>
+                                                     a Jobs job; each widget is a job parameter
     airlab status <name|run-id> -p <profile>
     airlab logs <name|run-id> -p <profile> [--node N]
     airlab list
 
 Plain argparse and the standard library only: works with python3, git and the Databricks CLI
 (>= 1.18, which includes `databricks air`). Submitting a converted notebook to AIR has no live
-receipt yet; treat that path as unverified until one is recorded.
+receipt yet, and neither has `airlab job`; treat both paths as unverified until one is recorded.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aircli, deps
+from . import aircli, deps, jobs
 from . import notebook as nb
 from . import project as pj
 
@@ -339,6 +341,60 @@ def _pflag(profile: str | None) -> str:
     return f" -p {profile}" if profile else ""
 
 
+# ── job ───────────────────────────────────────────────────────────────────────────────────
+
+def cmd_job(a) -> int:
+    """Deploy the project and create (or reset) a Jobs job whose parameters are its widgets."""
+    project = pj.load(a.name)
+    rep, staged = preflight(project)
+    if rep.errors:
+        _p(f"check {project.name} failed:")
+        rep.print()
+        return 1
+    if a.nodes and a.gpus:
+        return _err("pass --nodes or --gpus, not both")
+    text = staged.workload.read_text()
+    acc = a.hw or pj.yaml_scalar(text, "accelerator_type") or ""
+    saved = jobs.saved_job(project)
+    job_id = a.job_id if a.job_id is not None else (None if a.new else saved.get("job_id"))
+
+    def make_plan(workspace_dir: str) -> jobs.Plan:
+        return jobs.plan(
+            project, staged, job_name=a.job_name or f"airlab-{project.name}", volume=a.volume,
+            workspace_dir=workspace_dir, cluster_id=a.cluster_id or "", serverless=a.serverless,
+            usage_policy_name=a.usage_policy_name or "", usage_policy_id=a.usage_policy_id or "",
+            accelerator=acc, gpus=a.nodes * pj.gpus_per_node(acc) if a.nodes else a.gpus,
+            timeout_minutes=a.timeout, jobs_environment_file=a.jobs_environment_file or "",
+            notebook_path=a.notebook_path or "",
+            mlflow_experiment_directory=a.mlflow_experiment_directory or "")
+
+    workspace_dir = a.workspace_dir or saved.get("workspace_dir")
+    if workspace_dir:
+        plan = make_plan(workspace_dir)
+    else:
+        # Plan once with a placeholder so a bad input fails before the workspace is contacted.
+        home = "/Workspace/Users/{}/.airlab/jobs/" + project.name
+        plan = make_plan(home.format("<you>"))
+        if not a.dry_run:
+            plan = make_plan(home.format(jobs.current_user(a.profile)))
+    for note in plan.notes:
+        _p(f"  WARN  {note}")
+    if a.dry_run:
+        _p(json.dumps(plan.settings, indent=2))
+        _p(f"dry run: nothing uploaded, no job {'reset' if job_id else 'created'}")
+        return 0
+    _p(f"deploying {project.name} ({staged.files} files, {_size(staged.bytes)})")
+    jobs.deploy(plan, staged, a.profile, say=_p)
+    reset = job_id is not None
+    job_id = jobs.create_or_reset(plan, job_id, a.profile)
+    jobs.save_job(project, {"job_id": job_id, "profile": a.profile, "volume": a.volume,
+                            "workspace_dir": plan.workspace_dir, "job_name": plan.settings["name"]})
+    _p(f"{'reset' if reset else 'created'} job {job_id} ({plan.settings['name']})")
+    _p(f"  widgets as job parameters: {', '.join(plan.named) or '(none)'}")
+    _p(f"next: {jobs.run_now_command(job_id, plan.named, a.profile)}")
+    return 0
+
+
 # ── status / logs / list ──────────────────────────────────────────────────────────────────
 
 def _target(name_or_run: str) -> tuple[pj.Project | None, str | None]:
@@ -443,6 +499,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--print-only", action="store_true", help="print the submit command, run nothing")
     p.set_defaults(fn=cmd_run)
 
+    p = sub.add_parser("job", help="create/reset a Jobs job whose parameters are the widgets")
+    p.add_argument("name")
+    profile(p)
+    p.add_argument("--volume", required=True, metavar="/Volumes/c/s/v[/dir]",
+                   help="where the code archive and environment spec are uploaded")
+    compute = p.add_mutually_exclusive_group(required=True)
+    compute.add_argument("--cluster-id", help="classic cluster that runs the launcher notebook")
+    compute.add_argument("--serverless", action="store_true",
+                         help="run the launcher notebook on serverless (needs --usage-policy-id)")
+    p.add_argument("--usage-policy-name", help="default: usage_policy_name in workload.yaml")
+    p.add_argument("--usage-policy-id")
+    p.add_argument("--job-name", help="default airlab-<name>")
+    p.add_argument("--job-id", type=int, help="reset this job (default: the one airlab created before)")
+    p.add_argument("--new", action="store_true", help="create a new job even if one is remembered")
+    p.add_argument("--workspace-dir", metavar="/Workspace/...",
+                   help="default /Workspace/Users/<you>/.airlab/jobs/<name>")
+    p.add_argument("--mlflow-experiment-directory", metavar="/Workspace/...",
+                   help="parent of the MLflow experiment (default: the workspace dir)")
+    p.add_argument("--jobs-environment-file", metavar="/Volumes/...",
+                   help="a wheelhouse build's jobs-environment.json instead of the plain base env")
+    p.add_argument("--notebook-path", metavar="/Workspace/...",
+                   help="an already deployed run_ai_runtime_job notebook (default: deploy one)")
+    p.add_argument("--hw", help="override compute.accelerator_type")
+    p.add_argument("--nodes", type=int, help="nodes (accelerator_count = nodes x GPUs per node)")
+    p.add_argument("--gpus", type=int, help="total accelerators")
+    p.add_argument("--timeout", type=int, help="override timeout_minutes")
+    p.add_argument("--dry-run", action="store_true", help="print the job settings, change nothing")
+    p.set_defaults(fn=cmd_job)
+
     p = sub.add_parser("status", help="run state + receipt")
     p.add_argument("target", metavar="NAME|RUN_ID")
     profile(p)
@@ -463,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
-    except (pj.ProjectError, deps.DepsError) as e:
+    except (pj.ProjectError, deps.DepsError, jobs.JobError) as e:
         return _err(str(e))
     except KeyboardInterrupt:
         return 130

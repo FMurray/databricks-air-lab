@@ -47,7 +47,7 @@ It also prints findings, the parts of the notebook that won't behave the same un
 |---|---|
 | Python cells | run in order, as one script (`main.py`) |
 | `%pip install ...` | moved to `requirements.txt`, vendored, never installed at run time |
-| `dbutils.widgets.*` | values from the workload's `parameters`; `--param name=value` per run |
+| `dbutils.widgets.*` | values from the workload's `parameters`; `--param name=value` per run; job parameters with `airlab job` |
 | `dbutils.secrets.get("scope", "key")` | added to the workload's `secrets` block, read from an env var |
 | `dbutils.notebook.exit(v)` | prints `AIRLAB_NOTEBOOK_EXIT v` and ends the script |
 | `display()` | prints |
@@ -125,6 +125,46 @@ through, for example `-o usage_policy_name="<your team's policy>"`. `--print-onl
 Uploads and the MLflow experiment go under your own `/Workspace/Users/<you>/` folder; nothing needs
 `/Workspace/Shared`. The workload pins environment version 5. The CLI defaults to 6 when it's unset,
 and `vendor/` is resolved against v5.
+
+## 5. Make it a job with widget parameters
+
+`airlab run` submits one run, and widgets travel as the workload's `parameters`. To schedule the
+notebook, or trigger it with run-now and different widget values, create a Jobs job:
+
+```bash
+./airlab job train -p <profile> --volume /Volumes/<catalog>/<schema>/<volume>/airlab \
+  --cluster-id <classic-cluster-id> --dry-run       # print the job settings; change nothing
+./airlab job train -p <profile> --volume /Volumes/<catalog>/<schema>/<volume>/airlab \
+  --cluster-id <classic-cluster-id>                 # upload and create the job
+databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"lr": "1e-4"}}' -p <profile>
+```
+
+Every widget becomes a job parameter of the same name. Its default is the value in `workload.yaml`
+`parameters`, or the notebook's own default when the widget isn't listed there. Run `airlab job`
+again after changing the notebook or `vendor/`: it uploads again and resets the same job.
+
+An AI Runtime task can't read Jobs parameters itself. The job therefore has one task, a small
+launcher notebook, which Jobs hands the parameters to. The launcher writes them to a
+`hyperparameters.yaml` and submits the AIR run, where `dbutils.widgets.get` reads that file as it
+does under `airlab run`. That launcher is the one in
+`experiments/env-flexibility/vendored-wheels/orchestrated/`; its README has the details.
+
+| Needs | Why |
+|---|---|
+| `--volume` | the code archive and the environment spec are uploaded there |
+| `--cluster-id` or `--serverless` | compute for the launcher notebook, not for training; `--serverless` also needs `--usage-policy-id` |
+| a usage policy | `usage_policy_name` in `workload.yaml`, or `--usage-policy-name` / `--usage-policy-id` |
+| the Databricks CLI | the standalone `air` can't upload files or create jobs |
+
+Limits:
+
+- A project with `secrets` in `workload.yaml` is refused: the launcher has no secrets channel yet.
+- A widget named like one of the launcher's own parameters (`experiment`, `timeout_seconds`,
+  `wait`, ...) is not an individual job parameter. `airlab job` says so, and sends it with its
+  default.
+- Job parameters are strings, as widget values are.
+- The launcher task waits for the AIR run, so its compute stays up for the whole run.
+- `airlab job` has not run on a workspace yet. Check the settings with `--dry-run` first.
 
 ## Try it with the example
 

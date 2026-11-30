@@ -63,6 +63,8 @@ scripts/assets referenced by relative path.
   run with vendored deps. Guide: `docs/cookbook/submit-a-notebook-with-airlab.md`; receipts:
   `experiments/env-flexibility/airlab/NOTES.md`. Call AIR through `utils/airlab/aircli.py`
   (`databricks air` on CLI >= 1.18, else the standalone `air`); never hard-code `air` argv.
+  `./airlab job` makes a Jobs job with each notebook widget as a job parameter, through the
+  launcher in `experiments/env-flexibility/vendored-wheels/orchestrated/`.
 - Shared SQL/queries live in `utils/` as importable modules (see `utils/billing/queries.py`
   pattern) — the Training Hub app (`apps/training-hub/`) imports them; don't duplicate SQL.
 - Commit early and often with descriptive messages; the git log is the lab notebook.

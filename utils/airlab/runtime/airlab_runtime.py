@@ -60,7 +60,10 @@ def load_params(path: str | None = None) -> dict:
 
         data = yaml.safe_load(text) or {}
     except ImportError:
-        data = _flat_yaml(text)
+        try:
+            data = json.loads(text)  # the Jobs launcher writes the file as JSON (valid YAML)
+        except ValueError:
+            data = _flat_yaml(text)
     return {str(k): v for k, v in data.items()} if isinstance(data, dict) else {}
 
 
