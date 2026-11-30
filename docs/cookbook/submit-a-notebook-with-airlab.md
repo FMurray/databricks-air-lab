@@ -14,6 +14,14 @@ on a chosen GPU shape, possibly several nodes, with packages that can't come fro
 What you need: `python3` (3.8 or newer), `git`, and the Databricks CLI 1.18 or newer, which includes
 `databricks air`. Nothing to `pip install`: airlab uses the standard library only.
 
+**On Windows** (cmd.exe, ConEmu, PowerShell) use `airlab.cmd` in the repo root instead of
+`./airlab`; the commands and options are the same. Call it by its full path, for example
+`C:\src\databricks-air-lab\airlab.cmd init train --from my_notebook.py`. It needs Python from
+the `py` launcher or `python` on PATH. To keep projects outside the clone, set
+`AIRLAB_PROJECTS` to a folder of your own first (`set AIRLAB_PROJECTS=%USERPROFILE%\airlab-work\projects`).
+airlab writes the files that go to the container as UTF-8 with LF line endings whatever the
+console code page is. The Windows launcher has not been run on a Windows machine yet.
+
 !!! warning "Not yet run on a workspace"
     Every step is tested locally, including running a converted notebook from its staged directory
     and validating the generated YAML with Databricks CLI 1.20.0. No converted notebook has a live

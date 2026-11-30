@@ -76,6 +76,15 @@ Not verified, to settle with the first run:
    `workspace import-dir` for the two launcher files, on the customer's CLI version (1.20).
 5. `accelerator_count` above 1 (multi-node) through the launcher.
 
+## Windows (added 2026-11-30, not run on Windows)
+
+`airlab.cmd` is the cmd.exe launcher. airlab now reads and writes text as UTF-8 with LF endings
+(utils/airlab/textio.py) and prints follow-up commands in cmd.exe quoting on Windows. Checked on
+Linux only: a CRLF notebook with non-ASCII characters converts and stages cleanly under a
+non-UTF-8 default encoding (the test fails on the code before this change). To settle on a real
+Windows shell: `airlab.cmd` itself, `uv`/`pip` vendoring for the Linux target, hard links in
+staging, and the tar archive `airlab job` builds.
+
 ## Receipts
 
 | Date | Workspace | Run | Result |

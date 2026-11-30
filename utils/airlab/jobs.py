@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import shlex
 import shutil
 import subprocess
 import sys
@@ -31,7 +30,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import aircli
+from . import aircli, textio
 from . import project as pj
 
 ORCHESTRATED = pj.REPO / "experiments" / "env-flexibility" / "vendored-wheels" / "orchestrated"
@@ -122,7 +121,7 @@ def plan(project: pj.Project, staged: pj.Staged, *, job_name: str, volume: str, 
          timeout_minutes: int | None = None, jobs_environment_file: str = "",
          notebook_path: str = "", mlflow_experiment_directory: str = "") -> Plan:
     """Everything `airlab job` will upload and the job settings it will create. No side effects."""
-    text = staged.workload.read_text()
+    text = staged.workload.read_text(encoding="utf-8")
     notes: list[str] = []
     volume_dir = f"{volume.rstrip('/')}/{project.name}"
     if not volume_dir.startswith("/Volumes/") or len(volume_dir.split("/")) < 6:
@@ -200,7 +199,7 @@ def plan(project: pj.Project, staged: pj.Staged, *, job_name: str, volume: str, 
 
 def _run(argv: list[str], what: str) -> str:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=1800)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
     except FileNotFoundError:
         raise JobError(f"{argv[0]} not found: `airlab job` needs the Databricks CLI") from None
     except subprocess.TimeoutExpired:
@@ -247,7 +246,7 @@ def deploy(p: Plan, staged: pj.Staged, profile: str | None, say=print) -> None:
     with tempfile.TemporaryDirectory(prefix="airlab-job-") as tmp:
         if p.generated_environment is not None:
             spec = Path(tmp) / ENVIRONMENT_FILE
-            spec.write_text(json.dumps(p.generated_environment, indent=2) + "\n")
+            textio.write(spec, json.dumps(p.generated_environment, indent=2) + "\n")
             _run([exe, "fs", "cp", str(spec), f"dbfs:{p.environment_file}", "--overwrite", *prof],
                  "uploading the environment spec")
             say(f"  env spec  {p.environment_file}")
@@ -273,7 +272,7 @@ def create_or_reset(p: Plan, job_id: int | None, profile: str | None) -> int:
     with tempfile.TemporaryDirectory(prefix="airlab-job-") as tmp:
         body = Path(tmp) / "body.json"
         if job_id is None:
-            body.write_text(json.dumps(p.settings))
+            textio.write(body, json.dumps(p.settings))
             out = _run([exe, "api", "post", "/api/2.2/jobs/create", "--json", f"@{body}", *prof],
                        "creating the job")
             try:
@@ -283,7 +282,7 @@ def create_or_reset(p: Plan, job_id: int | None, profile: str | None) -> int:
             if job_id is None:
                 raise JobError(f"Jobs create returned no job_id: {out.strip()[-300:]}")
         else:
-            body.write_text(json.dumps({"job_id": job_id, "new_settings": p.settings}))
+            textio.write(body, json.dumps({"job_id": job_id, "new_settings": p.settings}))
             _run([exe, "api", "post", "/api/2.2/jobs/reset", "--json", f"@{body}", *prof],
                  f"resetting job {job_id}")
     return int(job_id)
@@ -292,7 +291,7 @@ def create_or_reset(p: Plan, job_id: int | None, profile: str | None) -> int:
 def run_now_command(job_id: int, named: dict[str, str], profile: str | None) -> str:
     """A run-now command line that overrides the first widget, as a template."""
     body = {"job_id": job_id, "job_parameters": dict(list(named.items())[:1])}
-    return shlex.join(["databricks", "jobs", "run-now", "--json", json.dumps(body), *_profile(profile)])
+    return textio.cmdline(["databricks", "jobs", "run-now", "--json", json.dumps(body), *_profile(profile)])
 
 
 # ── remembered job id ─────────────────────────────────────────────────────────────────────
@@ -300,11 +299,11 @@ def run_now_command(job_id: int, named: dict[str, str], profile: str | None) -> 
 def saved_job(project: pj.Project) -> dict:
     path = project.state / "job.json"
     try:
-        return json.loads(path.read_text()) if path.is_file() else {}
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except ValueError:
         return {}
 
 
 def save_job(project: pj.Project, data: dict) -> None:
     project.state.mkdir(exist_ok=True)
-    (project.state / "job.json").write_text(json.dumps(data, indent=2) + "\n")
+    textio.write((project.state / "job.json"), json.dumps(data, indent=2) + "\n")

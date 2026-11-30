@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from . import textio
+
 REPO = Path(__file__).resolve().parents[2]
 PROFILE_DIR = REPO / "experiments/env-flexibility/vendored-wheels/orchestrated/profiles/databricks_ai_v5"
 MANIFEST = ".airlab-vendor.json"
@@ -69,7 +71,7 @@ class Profile:
 
 
 def load_profile(profile_dir: Path = PROFILE_DIR) -> Profile:
-    meta = json.loads((profile_dir / "target_env.json").read_text())
+    meta = json.loads((profile_dir / "target_env.json").read_text(encoding="utf-8"))
     constraints = profile_dir / "constraints.txt"
     platforms = list(meta["platforms"])
     m = re.match(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)$", platforms[0])
@@ -79,7 +81,7 @@ def load_profile(profile_dir: Path = PROFILE_DIR) -> Profile:
     return Profile(
         name=meta.get("air_environment", profile_dir.name),
         constraints=constraints,
-        pins=parse_pinned(constraints.read_text()),
+        pins=parse_pinned(constraints.read_text(encoding="utf-8")),
         python_version=f"{full[0]}.{full[1]}",
         platforms=platforms,
         uv_platform=f"{m.group(3)}-manylinux_{m.group(1)}_{m.group(2)}",
@@ -134,7 +136,7 @@ def _platform_args(tool: str, profile: Profile) -> list[str]:
 
 def _run(cmd: list[str], what: str) -> subprocess.CompletedProcess:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError as e:
         raise DepsError(f"{what}: {cmd[0]} not found ({e})") from e
     if r.returncode != 0:
@@ -204,7 +206,7 @@ def stub_wheelhouse(profile: Profile) -> Path:
     tmp.mkdir(parents=True)
     for name, version in profile.pins.values():
         write_stub_wheel(tmp, name, version)
-    (tmp / ".complete").write_text("")
+    textio.write((tmp / ".complete"), "")
     if d.exists():
         shutil.rmtree(d)
     tmp.rename(d)
@@ -222,15 +224,15 @@ def resolve(requirements: Path, profile: Profile, source: Source, tool: str,
     if tool == "uv":
         out = workdir / "resolved.txt"
         _run(resolve_cmd(tool, requirements, profile, source, out), "resolving requirements (uv)")
-        return parse_pinned(out.read_text())
+        return parse_pinned(out.read_text(encoding="utf-8"))
     out = workdir / "pip-report.json"
     _run(resolve_cmd(tool, requirements, profile, source, out), "resolving requirements (pip >= 22.2)")
-    report = json.loads(out.read_text())
+    report = json.loads(out.read_text(encoding="utf-8"))
     resolved = {}
     for item in report.get("install", []):
         md = item.get("metadata", {})
         resolved[canonical(md["name"])] = (md["name"], md["version"])
-    (workdir / "resolved.txt").write_text(
+    textio.write(workdir / "resolved.txt",
         "".join(f"{n}=={v}\n" for n, v in sorted(resolved.values(), key=lambda x: canonical(x[0]))))
     return resolved
 
@@ -264,7 +266,7 @@ def base_pin_hints(requirements: list[str], profile: Profile) -> list[str]:
 def requirement_lines(path: Path) -> list[str]:
     if not path.is_file():
         return []
-    return [ln.strip() for ln in path.read_text().splitlines()
+    return [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.strip().startswith("#")]
 
 
@@ -308,7 +310,7 @@ def vendor(project_dir: Path, source: Source, tool: str | None = None,
         state.mkdir(exist_ok=True)
         shutil.copy(Path(tmp) / "resolved.txt", state / "resolved.txt")
     todo = delta(resolved, profile.pins)
-    (state / "delta.txt").write_text("".join(f"{n}=={v}\n" for n, v in todo))
+    textio.write((state / "delta.txt"), "".join(f"{n}=={v}\n" for n, v in todo))
     staging = project_dir / ".airlab" / "vendor.new"
     if staging.exists():
         shutil.rmtree(staging)
@@ -326,7 +328,7 @@ def vendor(project_dir: Path, source: Source, tool: str | None = None,
 
 def _write_manifest(vendor_path: Path, profile: Profile, todo: list[tuple[str, str]], tool: str,
                     source: Source) -> None:
-    (vendor_path / MANIFEST).write_text(json.dumps({
+    textio.write(vendor_path / MANIFEST, json.dumps({
         "profile": profile.name,
         "python": profile.python_version,
         "platform": profile.platforms[0],
@@ -339,7 +341,7 @@ def _write_manifest(vendor_path: Path, profile: Profile, todo: list[tuple[str, s
 
 def read_manifest(vendor_path: Path) -> dict | None:
     try:
-        return json.loads((vendor_path / MANIFEST).read_text())
+        return json.loads((vendor_path / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 

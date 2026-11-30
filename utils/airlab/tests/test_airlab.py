@@ -21,7 +21,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from utils.airlab import aircli, cli, deps, jobs
+from utils.airlab import aircli, cli, deps, jobs, textio
 from utils.airlab import notebook as nb
 from utils.airlab import project as pj
 from utils.airlab.runtime import airlab_runtime as rt
@@ -516,6 +516,59 @@ class CliFlowTest(Env):
         self.assertEqual(rc, 1)
         self.assertIn("vendor/ isn't built", out)
 
+
+
+
+# ── Windows: files for Linux stay UTF-8/LF, printed commands suit cmd.exe ────────────────
+
+class WindowsTest(Env):
+    def test_staged_files_are_utf8_lf(self):
+        # A notebook saved with CRLF and non-ASCII characters, as a Windows editor leaves it, read
+        # by a Python whose default text encoding is not UTF-8 (ASCII here, an ANSI page on Windows).
+        text = NOTEBOOK.replace("Trains a small model.", "Trains a small model \u2014 caf\u00e9.")
+        path = self.tmp / "nb.py"
+        path.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+        env = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+               "PYTHONPATH": str(pj.REPO), "AIRLAB_AIR": str(self.tmp / "no-such-cli")}
+        probe = subprocess.run([sys.executable, "-c", "import locale; print(locale.getpreferredencoding(False))"],
+                               capture_output=True, text=True, env=env)
+        if "utf" in probe.stdout.lower():
+            self.skipTest("can't get a non-UTF-8 default encoding on this platform")
+
+        def airlab(*args):
+            return subprocess.run([sys.executable, "-m", "utils.airlab", *args],
+                                  capture_output=True, env=env)
+
+        r = airlab("init", "win", "--from", str(path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = airlab("check", "win")          # stages; fails only on the missing AIR CLI
+        self.assertNotIn(b"Traceback", r.stderr, r.stderr)
+        staged = self.tmp / "build" / "win"
+        for name in ("main.py", pj.ENTRY, "workload.yaml"):
+            self.assertNotIn(b"\r", (staged / name).read_bytes(), name)
+        self.assertIn("caf\u00e9".encode("utf-8"), (staged / "main.py").read_bytes())
+        self.assertEqual(airlab("--help").returncode, 0)   # the help text has non-ASCII characters
+
+    def test_write_never_emits_crlf(self):
+        with mock.patch("os.linesep", "\r\n"):
+            textio.write(self.tmp / "f.sh", "a\nb\n")
+            textio.append(self.tmp / "f.sh", "c\n")
+        self.assertEqual((self.tmp / "f.sh").read_bytes(), b"a\nb\nc\n")
+
+    def test_printed_commands_use_cmd_quoting_on_windows(self):
+        argv = ["databricks", "jobs", "run-now", "--json", '{"job_id": 7, "job_parameters": {"lr": "1e-4"}}']
+        self.assertIn("'{", textio.cmdline(argv))
+        with mock.patch("os.name", "nt"):
+            line = textio.cmdline(argv)
+            self.assertNotIn("'", line)
+            self.assertIn('"{\\"job_id\\": 7', line)
+            self.assertTrue(textio.cd_and(Path("C:/b/ft"), ["databricks", "air"]).startswith("cd /d "))
+
+    def test_cmd_launcher_is_crlf_and_matches_bash_launcher(self):
+        raw = (pj.REPO / "airlab.cmd").read_bytes()
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+        self.assertIn(b"-m utils.airlab %*", raw)
+        self.assertIn(b"-m utils.airlab", (pj.REPO / "airlab").read_bytes())
 
 
 # ── airlab job: widgets as Jobs parameters ───────────────────────────────────────────────

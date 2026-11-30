@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import notebook as nb
+from . import textio
 
 REPO = Path(__file__).resolve().parents[2]
 RUNTIME = Path(__file__).resolve().parent / "runtime" / "airlab_runtime.py"
@@ -88,7 +89,7 @@ class Project:
             data["index_url"] = self.index_url
         if self.find_links:
             data["find_links"] = self.find_links
-        (self.dir / "airlab.json").write_text(json.dumps(data, indent=2) + "\n")
+        textio.write((self.dir / "airlab.json"), json.dumps(data, indent=2) + "\n")
 
 
 def load(name_or_dir: str) -> Project:
@@ -100,7 +101,7 @@ def load(name_or_dir: str) -> Project:
     if not cfg_path.is_file():
         raise ProjectError(f"no airlab project {name_or_dir!r} (looked for {cfg_path}); "
                            "create one with `airlab init`")
-    cfg = json.loads(cfg_path.read_text())
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     return Project(dir=d.resolve(), name=cfg["name"], notebook=cfg["notebook"],
                    launcher=cfg.get("launcher", "python"), index_url=cfg.get("index_url"),
                    find_links=list(cfg.get("find_links") or []))
@@ -241,7 +242,7 @@ def init(name: str, notebook_file: Path, accelerator: str = "GPU_1xA10", nodes: 
                            "(Workspace: ⋮ > Export > Source file) and pass the .py")
     if not notebook_file.is_file():
         raise ProjectError(f"no such notebook file: {notebook_file}")
-    with notebook_file.open(errors="replace") as f:
+    with notebook_file.open(encoding="utf-8", errors="replace") as f:
         lang = nb.non_python_language(f.readline(), notebook_file.suffix)
     if lang:
         raise ProjectError(
@@ -257,28 +258,27 @@ def init(name: str, notebook_file: Path, accelerator: str = "GPU_1xA10", nodes: 
     rel = f"src/{notebook_file.name}"
     if notebook_file.resolve() != (d / rel).resolve():
         shutil.copy2(notebook_file, d / rel)
-    conv = nb.convert((d / rel).read_text(), rel)
+    conv = nb.convert((d / rel).read_text(encoding="utf-8"), rel)
     project = Project(dir=d.resolve(), name=name, notebook=rel, launcher=launcher)
     project.save()
     reqs = d / "requirements.txt"
     if force and reqs.exists():
-        existing = {ln.strip() for ln in reqs.read_text().splitlines()}
+        existing = {ln.strip() for ln in reqs.read_text(encoding="utf-8").splitlines()}
         new = [r for r in conv.requirements if r not in existing]
         if new:
-            with reqs.open("a") as f:
-                f.write("".join(r + "\n" for r in new))
+            textio.append(reqs, "".join(r + "\n" for r in new))
     else:
         header = ("# Packages beyond the AIR base environment (env v5), one per line, pip syntax.\n"
                   "# `airlab deps` vendors only what the base doesn't already ship.\n")
-        reqs.write_text(header + "".join(r + "\n" for r in conv.requirements))
+        textio.write(reqs, header + "".join(r + "\n" for r in conv.requirements))
     if not (force and project.workload.exists()):
-        project.workload.write_text(workload_yaml(name, rel, conv, accelerator, nodes, timeout_minutes))
-    (d / ".gitignore").write_text("vendor/\n.airlab/\n")
+        textio.write(project.workload, workload_yaml(name, rel, conv, accelerator, nodes, timeout_minutes))
+    textio.write((d / ".gitignore"), "vendor/\n.airlab/\n")
     return project, conv
 
 
 def convert(project: Project) -> nb.Conversion:
-    return nb.convert(project.notebook_path.read_text(), project.notebook)
+    return nb.convert(project.notebook_path.read_text(encoding="utf-8"), project.notebook)
 
 
 # ── stage ─────────────────────────────────────────────────────────────────────────────────
@@ -332,9 +332,9 @@ def stage(project: Project) -> Staged:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    (out / "main.py").write_text(conv.script)
+    textio.write((out / "main.py"), conv.script)
     shutil.copy2(RUNTIME, out / RUNTIME.name)
-    (out / ENTRY).write_text(entry_script(project))
+    textio.write((out / ENTRY), entry_script(project))
     os.chmod(out / ENTRY, 0o755)
     # .gitignore files are left behind on purpose: the snapshot would apply them.
     ignore = shutil.ignore_patterns(".gitignore", "__pycache__", "*.pyc", ".DS_Store")
@@ -359,7 +359,7 @@ def snapshot_listing(directory: Path) -> tuple[list[str] | None, str]:
     if not git:
         return None, "git not on PATH (the AIR CLI needs it to build snapshots too)"
     inside = subprocess.run([git, "-C", str(directory), "rev-parse", "--is-inside-work-tree"],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     note = ""
     with tempfile.TemporaryDirectory(prefix="airlab-snap-") as tmp:
         if inside.returncode == 0 and inside.stdout.strip() == "true":
@@ -392,8 +392,7 @@ def dropped_from_snapshot(staged: Staged) -> tuple[list[str] | None, str]:
 def record_run(project: Project, entry: dict) -> None:
     project.state.mkdir(exist_ok=True)
     entry = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **entry}
-    with (project.state / "runs.jsonl").open("a") as f:
-        f.write(json.dumps(entry) + "\n")
+    textio.append(project.state / "runs.jsonl", json.dumps(entry) + "\n")
 
 
 def runs(project: Project) -> list[dict]:
@@ -401,7 +400,7 @@ def runs(project: Project) -> list[dict]:
     if not path.is_file():
         return []
     out = []
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         try:
             out.append(json.loads(line))
         except ValueError:

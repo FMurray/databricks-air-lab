@@ -36,7 +36,7 @@ _cache: dict[str, tuple[str, str]] = {}
 def databricks_version(exe: str = "databricks") -> tuple[int, int, int] | None:
     """(major, minor, patch) from `databricks version`, or None if it can't be run or parsed."""
     try:
-        r = subprocess.run([exe, "version"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([exe, "version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", r.stdout + r.stderr)
@@ -124,7 +124,7 @@ def call_json(argv_: list[str], cwd: str | None = None,
               timeout: int = 120) -> tuple[int, dict | None, dict | None, str]:
     """Run a JSON-mode argv. Returns (returncode, data, error, raw_text_without_ansi)."""
     try:
-        r = subprocess.run(argv_, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+        r = subprocess.run(argv_, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd, timeout=timeout)
     except FileNotFoundError:
         return 127, None, None, f"{argv_[0]} not found on PATH (need Databricks CLI >= 1.18 or `air`)"
     except subprocess.TimeoutExpired:

@@ -53,7 +53,7 @@ def load_params(path: str | None = None) -> dict:
     path = path or os.environ.get("HYPERPARAMETERS_PATH")
     if not path or not os.path.isfile(path):
         return {}
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         text = f.read()
     try:
         import yaml  # present in the AI environment; fall back if a slim image lacks it

@@ -21,14 +21,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import shlex
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import aircli, deps, jobs
+from . import aircli, deps, jobs, textio
 from . import notebook as nb
 from . import project as pj
 
@@ -66,7 +65,7 @@ def _export_from_workspace(path: str, profile: str | None, dest_dir: Path) -> Pa
     cmd = ["databricks", "workspace", "export", path, "--format", "SOURCE", "--file", str(dest)]
     if profile:
         cmd += ["-p", profile]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise pj.ProjectError(f"exporting {path} failed: {(r.stderr or r.stdout).strip()[-300:]}")
     return dest
@@ -174,7 +173,7 @@ def preflight(project: pj.Project) -> tuple[Report, pj.Staged]:
         where = f"{project.notebook}:{f.line}" if f.line else project.notebook
         rep.add(f.severity, f"{where}  {f.message}")
 
-    text = project.workload.read_text()
+    text = project.workload.read_text(encoding="utf-8")
     version = pj.yaml_scalar(text, "version")
     if version is None:
         rep.add(nb.ERROR, 'workload.yaml: pin environment.version: "5" (the CLI defaults to 6 when unset)')
@@ -301,7 +300,7 @@ def cmd_run(a) -> int:
         _p(f"check {project.name} failed:")
         rep.print()
         return 1
-    text = staged.workload.read_text()
+    text = staged.workload.read_text(encoding="utf-8")
     ovs, acc, oerr = _overrides(a, text)
     if oerr:
         return _err(oerr)
@@ -311,7 +310,7 @@ def cmd_run(a) -> int:
     argv = aircli.argv("run", "--file", "workload.yaml", *(["--dry-run"] if a.dry_run else []),
                        *aircli.override_args(ovs), profile=a.profile, json_out=True)
     if a.print_only:
-        _p(f"cd {shlex.quote(str(staged.dir))} && {shlex.join(argv)}")
+        _p(textio.cd_and(staged.dir, argv))
         return 0
     _p(f"submitting {project.name} ({acc}, staged {staged.files} files, {_size(staged.bytes)})"
        + (" [dry run]" if a.dry_run else ""))
@@ -353,7 +352,7 @@ def cmd_job(a) -> int:
         return 1
     if a.nodes and a.gpus:
         return _err("pass --nodes or --gpus, not both")
-    text = staged.workload.read_text()
+    text = staged.workload.read_text(encoding="utf-8")
     acc = a.hw or pj.yaml_scalar(text, "accelerator_type") or ""
     saved = jobs.saved_job(project)
     job_id = a.job_id if a.job_id is not None else (None if a.new else saved.get("job_id"))
@@ -545,6 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    textio.tolerant_console()
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
