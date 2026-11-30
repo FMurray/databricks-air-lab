@@ -26,6 +26,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 only-include = [
   "utils/__init__.py",
+  "utils/airlab/__init__.py",
+  "utils/airlab/aircli.py",                     # which AIR CLI to call (databricks air vs air)
   "utils/verification/__init__.py",
   "utils/verification/uat_cli.py",
   "utils/verification/uat_min.py",

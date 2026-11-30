@@ -1,0 +1,511 @@
+"""airlab tests: stdlib unittest, no workspace needed.
+
+    python3 -m unittest discover -s utils/airlab/tests -t .      (Python >= 3.8)
+
+Fake `air` / `databricks` executables stand in for the AIR CLI; vendoring runs `uv` offline against
+hand-built wheels (skipped when uv isn't on PATH).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+import zipfile
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from unittest import mock
+
+from utils.airlab import aircli, cli, deps
+from utils.airlab import notebook as nb
+from utils.airlab import project as pj
+from utils.airlab.runtime import airlab_runtime as rt
+
+NOTEBOOK = textwrap.dedent('''\
+    # Databricks notebook source
+    # MAGIC %md
+    # MAGIC # Fine-tune
+    # MAGIC Trains a small model.
+
+    # COMMAND ----------
+
+    # MAGIC %pip install -q peft==0.13.2 \\
+    # MAGIC   "trl>=0.11" --index-url https://example.invalid/simple
+
+    # COMMAND ----------
+
+    # DBTITLE 1,Parameters
+    dbutils.widgets.text("lr", "2e-4")
+    dbutils.widgets.dropdown("mode", "fast", ["fast", "slow"])
+    lr = float(dbutils.widgets.get("lr"))
+    mode = dbutils.widgets.get("mode")
+    token = dbutils.secrets.get("ml", "hf-token")
+
+    # COMMAND ----------
+
+    import fakepkg
+    print(f"RESULT lr={lr} mode={mode} token={token} fake={fakepkg.VALUE}")
+    display({"lr": lr})  # prints instead of rendering
+
+    # COMMAND ----------
+
+    dbutils.notebook.exit("done")
+    ''')
+
+BAD_CELLS = textwrap.dedent('''\
+    # Databricks notebook source
+    # MAGIC %run ./helpers
+
+    # COMMAND ----------
+
+    # MAGIC %sql SELECT 1
+
+    # COMMAND ----------
+
+    files = dbutils.fs.ls("/Volumes/x")
+    df = spark.read.table("t")
+    epochs = int(dbutils.widgets.get("epochs"))
+
+    # COMMAND ----------
+
+    # MAGIC %sh
+    # MAGIC nvidia-smi
+    ''')
+
+
+class Env(unittest.TestCase):
+    """Temp projects/build roots and a forced AIR CLI flavor per test."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="airlab-test-"))
+        self.env = mock.patch.dict(os.environ, {
+            "AIRLAB_PROJECTS": str(self.tmp / "projects"),
+            "AIRLAB_BUILD_DIR": str(self.tmp / "build"),
+            "AIRLAB_CACHE_DIR": str(self.tmp / "cache"),
+            "AIR_LAB_CONFIG": str(self.tmp / "config.json"),
+        })
+        self.env.start()
+        aircli.reset()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        aircli.reset()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def use_air(self, value: str) -> None:
+        os.environ["AIRLAB_AIR"] = value
+        aircli.reset()
+
+    def notebook_file(self, text: str = NOTEBOOK, name: str = "finetune.py") -> Path:
+        p = self.tmp / name
+        p.write_text(text)
+        return p
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(list(args))
+        return rc, out.getvalue(), err.getvalue()
+
+
+# ── aircli ───────────────────────────────────────────────────────────────────────────────
+
+class AirCliTest(Env):
+    def test_databricks_spelling(self):
+        self.use_air("databricks")
+        exe = aircli.flavor()[1]
+        self.assertEqual(aircli.argv("get", "42", profile="p", json_out=True),
+                         [exe, "air", "get", "42", "-o", "json", "-p", "p"])
+        self.assertEqual(aircli.argv("list"), [exe, "air", "list"])
+        self.assertEqual(aircli.override_args(["a=1", "b=2"]),
+                         ["--override", "a=1", "--override", "b=2"])
+
+    def test_standalone_spelling(self):
+        self.use_air("air")
+        self.assertEqual(aircli.argv("get", "42", profile="p", json_out=True),
+                         ["air", "--json", "-p", "p", "get", "run", "42"])
+        self.assertEqual(aircli.argv("list", profile="p"), ["air", "-p", "p", "list", "runs"])
+        self.assertEqual(aircli.override_args(["a=1", "b=2"]), ["--override", "a=1", "b=2"])
+        self.assertEqual(aircli.override_args([]), [])
+
+    def test_envelope_parsing(self):
+        pre = '[INFO] Using Profile: x\n{"v": 1, "ts": "t", "data": {"run_id": "7"}}\n'
+        self.assertEqual(aircli.parse_envelope(pre)["data"]["run_id"], "7")
+        pretty = 'noise {not json}\n' + json.dumps({"v": 1, "data": {"status": "PENDING"}}, indent=2)
+        self.assertEqual(aircli.parse_envelope(pretty)["data"]["status"], "PENDING")
+        err = json.dumps({"v": 1, "error": {"code": "X", "message": "bad"}}, indent=4)
+        self.assertEqual(aircli.parse_envelope(err)["error"]["message"], "bad")
+        self.assertIsNone(aircli.parse_envelope('{"other": 1} plain text'))
+
+    def test_missing_binary(self):
+        rc, data, err, raw = aircli.call_json([str(self.tmp / "nope"), "air", "list"])
+        self.assertEqual((rc, data, err), (127, None, None))
+        self.assertIn("not found", raw)
+
+    def test_uat_core_uses_adapter(self):
+        from utils.verification import uat_core
+        item = {"name": "x", "file": "workloads/x.yaml", "overrides": ["compute.num_accelerators=2"]}
+        self.use_air("air")
+        self.assertEqual(uat_core.air_cmd(item, "p", True),
+                         ["air", "-p", "p", "run", "--file", "workloads/x.yaml", "--dry-run",
+                          "--override", "compute.num_accelerators=2"])
+        self.assertEqual(uat_core.logs_cmd("9", "p"), ["air", "-p", "p", "logs", "9", "--node", "0"])
+        self.use_air("databricks")
+        cmd = uat_core.air_cmd(item, None, False, extra_overrides=["usage_policy_name=team a"])
+        self.assertEqual(cmd[1:], ["air", "run", "--file", "workloads/x.yaml",
+                                   "--override", "compute.num_accelerators=2",
+                                   "--override", "usage_policy_name=team a"])
+
+
+# ── notebook conversion ──────────────────────────────────────────────────────────────────
+
+class ConvertTest(unittest.TestCase):
+    def test_good_notebook(self):
+        conv = nb.convert(NOTEBOOK, "finetune.py")
+        self.assertTrue(conv.is_notebook)
+        self.assertEqual(conv.cells, 5)
+        self.assertEqual(conv.requirements, ["peft==0.13.2", "trl>=0.11"])
+        self.assertEqual(conv.params, {"lr": "2e-4", "mode": "fast"})
+        self.assertEqual(conv.secrets, {"AIRLAB_SECRET__ML_HF_TOKEN": "ml/hf-token"})
+        self.assertEqual(conv.errors, [])
+        msgs = [f.message for f in conv.findings]
+        self.assertTrue(any("--index-url" in m for m in msgs))
+        self.assertTrue(any("display()" in m for m in msgs))
+        compile(conv.script, "main.py", "exec")
+        self.assertIn("from airlab_runtime import dbutils", conv.script)
+        self.assertIn("# ---- cell 3 (notebook line 14) ----", conv.script)   # after the DBTITLE line
+        self.assertNotIn("DBTITLE", conv.script)
+        self.assertNotIn("%pip", conv.script.replace("# %pip", ""))
+
+    def test_unsupported_constructs(self):
+        conv = nb.convert(BAD_CELLS, "bad.py")
+        errors = {f.line: f.message for f in conv.errors}
+        self.assertIn(2, errors)            # %run
+        self.assertIn("%sql", errors[6])     # %sql cell
+        self.assertTrue(any("dbutils.fs" in m for m in errors.values()))
+        warns = [f.message for f in conv.findings if f.severity == nb.WARN]
+        self.assertTrue(any("spark" in m for m in warns))
+        self.assertTrue(any("'epochs'" in m for m in warns))
+        self.assertTrue(any("%sh" in m for m in warns))
+        self.assertIn("_airlab_sh('nvidia-smi')", conv.script)
+        compile(conv.script, "main.py", "exec")
+
+    def test_non_python_and_spark_only(self):
+        sql = nb.convert("-- Databricks notebook source\nSELECT 1\n", "q.sql")
+        self.assertEqual([f.severity for f in sql.findings], [nb.ERROR])
+        self.assertIn("SQL notebook", sql.findings[0].message)
+        spark_only = nb.convert("# Databricks notebook source\ndf = spark.table('t')\ndisplay(df)\n")
+        self.assertTrue(any(f.line == 0 and "Spark/SQL job" in f.message for f in spark_only.findings))
+        gpu = nb.convert("# Databricks notebook source\nimport torch\ndf = spark.table('t')\n")
+        self.assertFalse(any("Spark/SQL job" in f.message for f in gpu.findings))
+
+    def test_plain_script(self):
+        conv = nb.convert("print('hi')\n", "train.py")
+        self.assertFalse(conv.is_notebook)
+        self.assertEqual(conv.script, "print('hi')\n")
+
+    def test_secret_env_name_is_shared(self):
+        self.assertEqual(rt.secret_env_name("ml", "hf-token"), "AIRLAB_SECRET__ML_HF_TOKEN")
+
+
+class RuntimeShimTest(unittest.TestCase):
+    def test_widgets_params_and_types(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write('lr: "3e-4"\nepochs: 5\nflag: true\n')
+        try:
+            with mock.patch.dict(os.environ, {"HYPERPARAMETERS_PATH": f.name}):
+                d = rt.DBUtils()
+                d.widgets.text("lr", "2e-4")
+                d.widgets.text("other", "x")
+                self.assertEqual(d.widgets.get("lr"), "3e-4")
+                self.assertEqual(d.widgets.get("epochs"), "5")
+                self.assertEqual(d.widgets.get("flag"), "true")
+                self.assertEqual(d.widgets.get("other"), "x")
+                self.assertIsNone(d.widgets.getArgument("missing"))
+                with self.assertRaises(ValueError):
+                    d.widgets.get("missing")
+                with self.assertRaises(NotImplementedError):
+                    d.fs.ls("/")
+        finally:
+            os.unlink(f.name)
+
+    def test_flat_yaml_fallback(self):
+        self.assertEqual(rt._flat_yaml('a: "1"\n# c\nb: two\n  nested: x\n'), {"a": "1", "b": "two"})
+
+
+# ── project / staging / snapshot ─────────────────────────────────────────────────────────
+
+class ProjectTest(Env):
+    def test_init_files(self):
+        project, conv = pj.init("ft-1", self.notebook_file())
+        text = project.workload.read_text()
+        self.assertEqual(pj.yaml_scalar(text, "version"), "5")
+        self.assertEqual(pj.yaml_scalar(text, "root_path"), ".")
+        self.assertEqual(pj.yaml_scalar(text, "accelerator_type"), "GPU_1xA10")
+        self.assertEqual(pj.yaml_block_keys(text, "parameters"), ["lr", "mode"])
+        self.assertEqual(pj.yaml_block_keys(text, "secrets"), ["AIRLAB_SECRET__ML_HF_TOKEN"])
+        self.assertIn("peft==0.13.2", (project.dir / "requirements.txt").read_text())
+        self.assertEqual((project.dir / ".gitignore").read_text(), "vendor/\n.airlab/\n")
+        self.assertEqual(pj.load("ft-1").notebook, "src/finetune.py")
+        with self.assertRaises(pj.ProjectError):
+            pj.init("ft-1", self.notebook_file())          # exists
+        project2, _ = pj.init("ft-1", self.notebook_file(), force=True)
+        self.assertEqual(project2.workload.read_text(), text)  # --force keeps workload.yaml
+
+    def test_init_rejects(self):
+        with self.assertRaises(pj.ProjectError):
+            pj.init("bad name", self.notebook_file())
+        with self.assertRaises(pj.ProjectError):
+            pj.init("x", self.notebook_file("{}", "nb.ipynb"))
+        with self.assertRaisesRegex(pj.ProjectError, r"(?s)SQL notebook.*workspace import"):
+            pj.init("x", self.notebook_file("-- Databricks notebook source\nSELECT 1\n", "q.sql"))
+        project, _ = pj.init("multi", self.notebook_file(), accelerator="GPU_8xH100", nodes=2,
+                             launcher="torchrun")
+        self.assertEqual(pj.yaml_scalar(project.workload.read_text(), "num_accelerators"), "16")
+        self.assertIn("torch.distributed.run", pj.entry_script(project))
+
+    def _project_with_vendor(self) -> pj.Project:
+        project, _ = pj.init("ft", self.notebook_file())
+        pkg = project.dir / "vendor" / "fakepkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("VALUE = 'vendored'\n")
+        return project
+
+    def test_stage_keeps_gitignored_vendor(self):
+        project = self._project_with_vendor()
+        staged = pj.stage(project)
+        self.assertFalse(str(staged.dir).startswith(str(pj.REPO)))
+        for f in ("main.py", "airlab_runtime.py", pj.ENTRY, "workload.yaml",
+                  "src/finetune.py", "vendor/fakepkg/__init__.py"):
+            self.assertTrue((staged.dir / f).is_file(), f)
+        self.assertFalse((staged.dir / ".gitignore").exists())
+        if shutil.which("git"):
+            dropped, _note = pj.dropped_from_snapshot(staged)
+            self.assertEqual(dropped, [])
+            (staged.dir / ".gitignore").write_text("vendor/\n")   # what staging must avoid
+            dropped, _note = pj.dropped_from_snapshot(staged)
+            self.assertIn("vendor/fakepkg/__init__.py", dropped)
+
+    def test_entrypoint_runs_converted_notebook(self):
+        project = self._project_with_vendor()
+        staged = pj.stage(project)
+        params = self.tmp / "hyperparameters.yaml"
+        params.write_text('lr: "1e-3"\n')
+        bindir = self.tmp / "bin"            # make `python3` this interpreter (the AIR image's
+        bindir.mkdir()                       # python is absent here, so the entry falls back)
+        (bindir / "python3").symlink_to(sys.executable)
+        env = dict(os.environ, CODE_SOURCE_PATH=str(staged.dir), HYPERPARAMETERS_PATH=str(params),
+                   AIRLAB_SECRET__ML_HF_TOKEN="s3cret", PATH=f"{bindir}:{os.environ['PATH']}")
+        env.pop("PYTHONPATH", None)
+        r = subprocess.run(["bash", str(staged.dir / pj.ENTRY)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("AIRLAB_START project=ft", r.stdout)
+        self.assertIn("RESULT lr=0.001 mode=fast token=s3cret fake=vendored", r.stdout)
+        self.assertIn("{'lr': 0.001}", r.stdout)
+        self.assertIn(f"{rt.EXIT_SENTINEL} done", r.stdout)
+
+
+# ── deps ─────────────────────────────────────────────────────────────────────────────────
+
+def make_wheel(directory: Path, name: str, version: str, requires: list[str] = ()) -> Path:
+    """A minimal valid pure-Python wheel."""
+    dist = name.replace("-", "_")
+    path = directory / f"{dist}-{version}-py3-none-any.whl"
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n" + \
+        "".join(f"Requires-Dist: {r}\n" for r in requires)
+    files = {
+        f"{dist}/__init__.py": f"VERSION = {version!r}\n",
+        f"{dist}-{version}.dist-info/METADATA": meta,
+        f"{dist}-{version}.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record = "".join(f"{k},,\n" for k in files) + f"{dist}-{version}.dist-info/RECORD,,\n"
+    with zipfile.ZipFile(path, "w") as z:
+        for k, v in files.items():
+            z.writestr(k, v)
+        z.writestr(f"{dist}-{version}.dist-info/RECORD", record)
+    return path
+
+
+class DepsTest(Env):
+    def test_parse_and_delta(self):
+        pins = deps.parse_pinned("# c\nabsl-py==2.3.1\nTyping_Extensions==4.12.2 ; python_version>'3'\n"
+                                 "pkg[extra]==1.0 \\\n    --hash=sha256:x\n--index-url y\n")
+        self.assertEqual(pins, {"absl-py": ("absl-py", "2.3.1"),
+                                "typing-extensions": ("Typing_Extensions", "4.12.2"),
+                                "pkg": ("pkg", "1.0")})
+        resolved = {"absl-py": ("absl_py", "2.3.1"), "typing-extensions": ("typing_extensions", "4.13.0"),
+                    "peft": ("peft", "0.13.2")}
+        self.assertEqual(deps.delta(resolved, pins), [("peft", "0.13.2"), ("typing_extensions", "4.13.0")])
+
+    def test_stub_wheelhouse(self):
+        prof = deps.load_profile()
+        d = deps.stub_wheelhouse(prof)
+        stubs = sorted(p.name for p in d.glob("*.whl"))
+        self.assertEqual(len(stubs), len(prof.pins))
+        self.assertIn("torch-2.9.0+cu129-py3-none-any.whl", stubs)   # local versions survive
+        with zipfile.ZipFile(d / "psutil-5.9.0-py3-none-any.whl") as z:
+            self.assertEqual(sorted(z.namelist()), ["psutil-5.9.0.dist-info/METADATA",
+                                                    "psutil-5.9.0.dist-info/RECORD",
+                                                    "psutil-5.9.0.dist-info/WHEEL"])
+        self.assertEqual(deps.stub_wheelhouse(prof), d)                # cached
+
+    def test_profile_and_source(self):
+        prof = deps.load_profile()
+        self.assertEqual((prof.python_version, prof.uv_platform, prof.abi),
+                         ("3.12", "x86_64-manylinux_2_39", "cp312"))
+        self.assertEqual(len(prof.pins), 433)
+        src = deps.Source(index_url="https://user:tok@mirror.example:8443/simple/?x=1")
+        self.assertEqual(src.describe(), "index https://mirror.example:8443/simple/")
+        self.assertEqual(deps.Source(find_links=["/w"]).args(), ["--no-index", "--find-links", "/w"])
+        with self.assertRaises(deps.DepsError):
+            project, _ = pj.init("nosrc", self.notebook_file())
+            deps.vendor(project.dir, deps.Source())
+
+    @unittest.skipUnless(shutil.which("uv"), "uv not on PATH")
+    def test_vendor_offline_with_uv(self):
+        wheels = self.tmp / "wheels"
+        wheels.mkdir()
+        make_wheel(wheels, "airlabfake", "0.1.0", requires=["absl-py"])
+        make_wheel(wheels, "absl-py", "2.3.1")       # pinned in the v5 base: must not be vendored
+        project, _ = pj.init("v", self.notebook_file())
+        (project.dir / "requirements.txt").write_text("airlabfake\n")
+        res = deps.vendor(project.dir, deps.Source(find_links=[str(wheels)]), tool="uv")
+        self.assertEqual((res.resolved, res.in_base, res.vendored), (2, 1, [("airlabfake", "0.1.0")]))
+        vendor = project.dir / "vendor"
+        self.assertTrue((vendor / "airlabfake" / "__init__.py").is_file())
+        self.assertFalse((vendor / "absl_py").exists())
+        manifest = deps.read_manifest(vendor)
+        self.assertEqual(manifest["packages"], ["airlabfake==0.1.0"])
+        self.assertEqual(deps.missing_from_vendor(vendor, manifest["packages"]), [])
+        self.assertEqual(deps.missing_from_vendor(vendor, ["nope==1"]), ["nope==1"])
+        rc, out, _ = self.cli("check", "v")
+        self.assertIn("vendor/: 1 package(s) beyond the base env", out)
+
+    @unittest.skipUnless(subprocess.run([sys.executable, "-m", "pip", "--version"],
+                                        capture_output=True).returncode == 0, "pip not importable")
+    def test_vendor_offline_with_pip(self):
+        wheels = self.tmp / "wheels"
+        wheels.mkdir()
+        make_wheel(wheels, "airlabfake", "0.1.0", requires=["absl-py"])
+        make_wheel(wheels, "absl-py", "2.3.1")
+        project, _ = pj.init("vp", self.notebook_file())
+        (project.dir / "requirements.txt").write_text("airlabfake\n")
+        res = deps.vendor(project.dir, deps.Source(find_links=[str(wheels)]), tool="pip")
+        self.assertEqual((res.resolved, res.in_base, res.vendored), (2, 1, [("airlabfake", "0.1.0")]))
+        self.assertTrue((project.dir / "vendor" / "airlabfake" / "__init__.py").is_file())
+        self.assertEqual((project.dir / ".airlab" / "delta.txt").read_text(), "airlabfake==0.1.0\n")
+
+
+# ── CLI end to end with fake AIR binaries ────────────────────────────────────────────────
+
+FAKE = r'''#!{python}
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_AIR_LOG"], "a") as f:
+    f.write(json.dumps({{"argv": args, "cwd": os.getcwd()}}) + "\n")
+words = [a for a in args if not a.startswith("-")]
+def out(data):
+    text = json.dumps({{"v": 1, "ts": "t", "data": data}}, indent={indent})
+    print("[INFO] Using Profile: fake\n" + text if {preamble} else text)
+if "run" in words:
+    out({{"status": "DRY_RUN_OK", "dry_run": True}} if "--dry-run" in args
+        else {{"status": "PENDING", "run_id": "777", "dashboard_url": "https://x/jobs/runs/777"}})
+elif "get" in words:
+    out({{"run_id": "777", "status": "SUCCESS", "dashboard_url": "https://x/r/777",
+          "mlflow_url": "https://x/ml/777"}})
+elif "logs" in words:
+    print("log line from node 0")
+elif "version" in words:
+    print("Databricks CLI v1.20.0")
+'''
+
+
+class CliFlowTest(Env):
+    def fake(self, name: str, indent, preamble: bool) -> Path:
+        d = self.tmp / "fakebin"
+        d.mkdir(exist_ok=True)
+        p = d / name
+        p.write_text(FAKE.format(python=sys.executable, indent=indent, preamble=preamble))
+        p.chmod(0o755)
+        os.environ["FAKE_AIR_LOG"] = str(self.tmp / "calls.jsonl")
+        self.use_air(str(p))
+        return p
+
+    def calls(self) -> list[dict]:
+        return [json.loads(l) for l in (self.tmp / "calls.jsonl").read_text().splitlines()]
+
+    def init_good(self) -> None:
+        nbtext = NOTEBOOK.replace("import fakepkg\n", "").replace(" fake={fakepkg.VALUE}", "")
+        (self.tmp / "nb.py").write_text(nbtext)
+        rc, out, err = self.cli("init", "ft", "--from", str(self.tmp / "nb.py"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("requirements.txt  2 from %pip: peft==0.13.2, trl>=0.11", out)
+        # requirements need vendoring before check passes; empty them for the flow test
+        (self.tmp / "projects/ft/requirements.txt").write_text("# none\n")
+
+    def test_run_status_logs_with_databricks_flavor(self):
+        self.fake("databricks", indent=2, preamble=False)
+        self.init_good()
+        rc, out, err = self.cli("check", "ft", "-p", "prof")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("remote dry run: DRY_RUN_OK", out)
+        self.assertIn("nothing dropped", out)
+        rc, out, err = self.cli("run", "ft", "-p", "prof", "--param", "lr=5e-4", "--nodes", "1")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("submitted run 777", out)
+        run_call = [c for c in self.calls() if "run" in c["argv"] and "--dry-run" not in c["argv"]][-1]
+        self.assertEqual(run_call["argv"][:4], ["air", "run", "--file", "workload.yaml"])
+        self.assertIn("parameters.lr=5e-4", run_call["argv"])
+        self.assertEqual(run_call["argv"].count("--override"), 2)   # repeated flag form
+        self.assertEqual(Path(run_call["cwd"]).resolve(), (self.tmp / "build/ft").resolve())
+        self.assertEqual(pj.last_run_id(pj.load("ft")), "777")
+        rc, out, err = self.cli("status", "ft", "-p", "prof")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("run 777 -> SUCCESS", out)
+        self.assertIn("mlflow    https://x/ml/777", out)
+        rc, out, _ = self.cli("list")
+        self.assertIn("last run 777 PENDING", out)
+
+    def test_standalone_flavor_and_spend_gate(self):
+        self.fake("air", indent="None", preamble=True)
+        self.init_good()
+        rc, _out, err = self.cli("run", "ft", "--hw", "GPU_8xH100", "--nodes", "2")
+        self.assertEqual(rc, 2)
+        self.assertIn("--confirm-spend", err)
+        rc, out, err = self.cli("run", "ft", "--hw", "GPU_8xH100", "--nodes", "2", "--confirm-spend")
+        self.assertEqual(rc, 0, out + err)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[:2], ["--json", "run"])
+        i = argv.index("--override")
+        self.assertEqual(argv[i:i + 3], ["--override", "compute.accelerator_type=GPU_8xH100",
+                                         "compute.num_accelerators=16"])
+        rc, out, _ = self.cli("run", "ft", "--print-only", "--hw", "GPU_1xH100")
+        self.assertIn("compute.accelerator_type=GPU_1xH100", out)
+
+    def test_check_blocks_errors(self):
+        self.fake("databricks", indent=2, preamble=False)
+        (self.tmp / "bad.py").write_text(BAD_CELLS)
+        rc, out, _ = self.cli("init", "bad", "--from", str(self.tmp / "bad.py"))
+        self.assertEqual(rc, 0)
+        self.assertIn("fix the", out)
+        rc, out, _ = self.cli("run", "bad", "-p", "prof")
+        self.assertEqual(rc, 1)
+        self.assertIn("%run isn't supported", out)
+        self.assertFalse((self.tmp / "calls.jsonl").exists() and
+                         any("run" in c["argv"] for c in self.calls()))
+
+    def test_check_flags_unvendored_requirements(self):
+        self.fake("databricks", indent=2, preamble=False)
+        rc, _, _ = self.cli("init", "ft", "--from", str(self.notebook_file()))
+        rc, out, _ = self.cli("check", "ft")
+        self.assertEqual(rc, 1)
+        self.assertIn("vendor/ isn't built", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

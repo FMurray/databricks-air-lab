@@ -59,6 +59,10 @@ scripts/assets referenced by relative path.
   specifics) are gitignored siblings without `.example`.
 - Experiments: one dir per family under `experiments/`, findings in its `NOTES.md`; facts that
   generalize get promoted to `docs/`.
+- Practitioner CLI: `./airlab` (`utils/airlab/`, stdlib only) takes an existing notebook to an AIR
+  run with vendored deps. Guide: `docs/cookbook/submit-a-notebook-with-airlab.md`; receipts:
+  `experiments/env-flexibility/airlab/NOTES.md`. Call AIR through `utils/airlab/aircli.py`
+  (`databricks air` on CLI >= 1.18, else the standalone `air`); never hard-code `air` argv.
 - Shared SQL/queries live in `utils/` as importable modules (see `utils/billing/queries.py`
   pattern) — the Training Hub app (`apps/training-hub/`) imports them; don't duplicate SQL.
 - Commit early and often with descriptive messages; the git log is the lab notebook.

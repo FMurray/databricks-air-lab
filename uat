@@ -10,7 +10,9 @@
 #
 # Picks the pretty Typer+Rich front-end when those deps import; otherwise falls back to the
 # stdlib-only front-end (uat_min) — so it works in a no-PyPI customer env with just python3.
-# The run/status verbs additionally need the `air` + `databricks` CLIs on PATH.
+# The run/status verbs additionally need the Databricks CLI on PATH: >= 1.18 includes
+# `databricks air`; the standalone `air` is used only when the Databricks CLI is older
+# (utils/airlab/aircli.py; force one with AIRLAB_AIR=databricks|air).
 set -euo pipefail
 cd "$(dirname "$0")"
 PY="$(command -v python3 || command -v python)"

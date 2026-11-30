@@ -20,16 +20,18 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..airlab import aircli
 from . import uat_prefs
 from . import uat_suite
 from .results.registry import TESTS
 
 REG = {t["id"]: t for t in TESTS}
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-# We drive `air` itself (not `databricks jobs get-run`) for submit + status, so auth/workspace
-# resolution always matches whatever `air run` used — no ambient-profile mismatch. `air --json`
-# emits a structured envelope {"v":1,"ts":..,"data":{..}} on stdout; `data.status` is the run
-# state, `data.dashboard_url` the run URL, `data.mlflow_url` the log/metrics link.
+ANSI = aircli.ANSI
+# We drive the AIR CLI itself (not `databricks jobs get-run`) for submit + status, so auth/workspace
+# resolution always matches whatever `air run` used — no ambient-profile mismatch. Which binary
+# (`databricks air` on CLI >= 1.18, or the standalone `air`) and its spelling live in
+# utils/airlab/aircli.py. Both emit the envelope {"v":1,"ts":..,"data":{..}}; `data.status` is the
+# run state, `data.dashboard_url` the run URL, `data.mlflow_url` the log/metrics link.
 TERMINAL = {"SUCCESS", "FAILED", "TIMEDOUT", "CANCELED", "INTERNAL_ERROR", "SKIPPED"}
 
 
@@ -221,44 +223,27 @@ def check_overrides(tokens: list[str]) -> str | None:
 def air_cmd(item: dict, profile: str | None, dry_run: bool,
             repo: str | None = None, extra_overrides: list[str] | None = None) -> list[str]:
     file_arg = composed_workload_file(item, repo) if repo else item["file"]
-    cmd = ["air", "run", "--file", file_arg, *profile_args(profile)]
-    if dry_run:
-        cmd.append("--dry-run")
     overrides = list(item["overrides"]) + list(extra_overrides or [])
-    if overrides:
-        cmd += ["--override", *overrides]
-    return cmd
+    return aircli.argv("run", "--file", file_arg, *(["--dry-run"] if dry_run else []),
+                       *aircli.override_args(overrides), profile=profile)
 
 
-def _air_json(args: list[str], profile: str | None, cwd: str | None = None,
+def _air_json(argv: list[str], cwd: str | None = None,
               timeout: int = 120) -> tuple[int, dict | None, str]:
-    """Run `air --json [ -p PROFILE ] <args>` and return (returncode, data, raw_text).
+    """Run a JSON-mode AIR CLI argv (aircli.argv(..., json_out=True)); return (rc, data, raw_text).
 
-    `data` is the parsed envelope's `data` object (None if no envelope was emitted — e.g. an
-    early auth error). `--json` still prints an `[INFO] Using Profile:` preamble, so we scan
-    lines for the one that parses as the {"v":..,"data":..} envelope rather than assuming it's
-    the whole of stdout."""
-    r = subprocess.run(["air", "--json", *profile_args(profile), *args],
-                       capture_output=True, text=True, cwd=cwd, timeout=timeout)
-    data = None
-    for line in (r.stdout.splitlines() + r.stderr.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and "data" in obj:
-                data = obj["data"]
-                break
-    return r.returncode, data, ANSI.sub("", r.stdout + r.stderr).strip()
+    `data` is the envelope's `data` object (None if no envelope came back — e.g. an early auth
+    error, whose message is in raw_text). aircli.parse_envelope skips the standalone CLI's
+    `[INFO] Using Profile:` preamble and handles multi-line JSON."""
+    rc, data, _err, raw = aircli.call_json(argv, cwd=cwd, timeout=timeout)
+    return rc, data, raw
 
 
 def submit(item: dict, profile: str | None, dry_run: bool, repo: str,
            extra_overrides: list[str] | None = None) -> tuple[str | None, str, str]:
     """Submit one item; return (run_id, status, detail).
 
-    Uses `air --json run …` so the returned envelope carries run_id/status directly. `air run`
+    Uses the AIR CLI's `run` in JSON mode so the envelope carries run_id/status directly. `air run`
     submits and returns (it does not block to completion), so we get the id and poll separately.
     A `--dry-run` validates + uploads the snapshot but skips the Jobs API: it returns
     status='DRY_RUN_OK' and NO run_id — that is success, not failure. run_id is also None on a
@@ -267,22 +252,19 @@ def submit(item: dict, profile: str | None, dry_run: bool, repo: str,
     When ~/.air-lab prefs set wheels_root + a wheel list for this item, submits a composed
     YAML with those absolute paths merged into environment.dependencies (variant C)."""
     file_arg = composed_workload_file(item, repo)
-    args = ["run", "--file", file_arg]
-    if dry_run:
-        args.append("--dry-run")
     overrides = list(item["overrides"]) + list(extra_overrides or [])
-    if overrides:
-        args += ["--override", *overrides]
-    _rc, data, raw = _air_json(args, profile, cwd=repo, timeout=600)
+    argv = aircli.argv("run", "--file", file_arg, *(["--dry-run"] if dry_run else []),
+                       *aircli.override_args(overrides), profile=profile, json_out=True)
+    _rc, data, raw = _air_json(argv, cwd=repo, timeout=600)
     data = data or {}
     return data.get("run_id"), data.get("status", ""), raw[-300:] or "no output"
 
 
 def run_state(run_id: str, profile: str | None) -> dict:
-    """Run details via `air --json get run <id>`: dict with status + dashboard_url + mlflow_url.
+    """Run details via the AIR CLI's `get` (JSON): dict with status + dashboard_url + mlflow_url.
 
     Returns {'status': 'UNKNOWN', 'detail': …} if no envelope came back (auth/id problem)."""
-    _rc, data, raw = _air_json(["get", "run", run_id], profile)
+    _rc, data, raw = _air_json(aircli.argv("get", run_id, profile=profile, json_out=True))
     if not data or "status" not in data:
         return {"status": "UNKNOWN", "detail": raw[-160:]}
     return data
@@ -430,5 +412,5 @@ def select_launches(tier: str, only: str | None, hw: str | None) -> tuple[list[d
 
 
 def logs_cmd(run_id: str, profile: str | None, node: int = 0) -> list[str]:
-    """`air logs` argv — live stream for a running job, full history for a completed one."""
-    return ["air", *profile_args(profile), "logs", str(run_id), "--node", str(node)]
+    """AIR CLI `logs` argv — live stream for a running job, full history for a completed one."""
+    return aircli.argv("logs", str(run_id), "--node", str(node), profile=profile)

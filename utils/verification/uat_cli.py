@@ -44,6 +44,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
+from ..airlab import aircli
 from . import uat_core as core
 from . import uat_prefs
 from . import uat_suite
@@ -68,13 +69,14 @@ def _id_cell(run_id: str, url: str | None) -> Text:
 
 
 def _air_list_runs(profile: str | None) -> int:
-    """Hand the TTY to `air list runs` — the CLI's own navigable run picker."""
-    cmd = ["air", *core.profile_args(profile), "list", "runs"]
+    """Hand the TTY to the AIR CLI's run list — its own navigable run picker."""
+    cmd = aircli.argv("list", profile=profile)
     console.print(f"[dim]$ {' '.join(cmd)}[/]")
     try:
         return subprocess.call(cmd)
     except FileNotFoundError:
-        console.print("[red]air not on PATH[/] — install with: uv tool install databricks-air")
+        console.print(f"[red]{cmd[0]} not on PATH[/] — install Databricks CLI >= 1.18 "
+                      "(includes `databricks air`) or the standalone `air`")
         return 127
 
 

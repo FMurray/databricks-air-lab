@@ -1,0 +1,386 @@
+"""airlab projects: scaffold, stage and inspect a notebook-backed AIR workload.
+
+A project is a directory (default projects/<name>/ in the repo) the team owns and edits:
+
+    airlab.json        airlab settings: which notebook, launcher, package source
+    workload.yaml      the AIR workload (compute, env, parameters, secrets...). Standard
+                       `databricks air run -h config` fields; airlab submits a staged copy of it.
+    requirements.txt   packages beyond the base environment (seeded from %pip cells)
+    src/               the notebook (Databricks source export) plus any helper modules
+    vendor/            vendored packages, built by `airlab deps` (gitignored)
+
+Staging builds a self-contained copy OUTSIDE the repo (~/.air-lab/build/<name>/, or
+$AIRLAB_BUILD_DIR/<name>/): the converted notebook (main.py), the runtime shim, src/, vendor/, the
+entrypoint and workload.yaml with `root_path: .`. The AIR CLI snapshots that directory, and its
+snapshot honours .gitignore (`git ls-files --exclude-standard`, databricks/cli v1.20
+cmd/air/snapshot_package.go), so staging outside the repo is what keeps a gitignored vendor/ in
+the upload. `snapshot_listing` reruns the CLI's exact listing to prove it. Stdlib only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import notebook as nb
+
+REPO = Path(__file__).resolve().parents[2]
+RUNTIME = Path(__file__).resolve().parent / "runtime" / "airlab_runtime.py"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # AIR experiment/run name rules
+ENTRY = "airlab_entry.sh"
+LAUNCHERS = ("python", "torchrun")
+AI_PYTHON = "/opt/databricks-environments/databricks-ai/bin/python"
+
+# GPUs per node by accelerator type; anything else is read from the name (GPU_<n>x...).
+GPUS_PER_NODE = {"GPU_1xA10": 1, "GPU_1xH100": 1, "GPU_8xH100": 8}
+CHEAP = {"GPU_1xA10"}
+
+
+class ProjectError(RuntimeError):
+    pass
+
+
+def gpus_per_node(accelerator: str) -> int:
+    if accelerator in GPUS_PER_NODE:
+        return GPUS_PER_NODE[accelerator]
+    m = re.match(r"GPU_(\d+)x", accelerator)
+    return int(m.group(1)) if m else 1
+
+
+def projects_root() -> Path:
+    return Path(os.environ.get("AIRLAB_PROJECTS", REPO / "projects"))
+
+
+def build_root() -> Path:
+    return Path(os.environ.get("AIRLAB_BUILD_DIR", Path.home() / ".air-lab" / "build"))
+
+
+@dataclass
+class Project:
+    dir: Path
+    name: str
+    notebook: str            # path relative to dir
+    launcher: str = "python"
+    index_url: str | None = None
+    find_links: list[str] = field(default_factory=list)
+
+    @property
+    def notebook_path(self) -> Path:
+        return self.dir / self.notebook
+
+    @property
+    def workload(self) -> Path:
+        return self.dir / "workload.yaml"
+
+    @property
+    def state(self) -> Path:
+        return self.dir / ".airlab"
+
+    def save(self) -> None:
+        data = {"version": 1, "name": self.name, "notebook": self.notebook, "launcher": self.launcher}
+        if self.index_url:
+            data["index_url"] = self.index_url
+        if self.find_links:
+            data["find_links"] = self.find_links
+        (self.dir / "airlab.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
+def load(name_or_dir: str) -> Project:
+    """A project by name (under projects_root()) or by directory path."""
+    d = Path(name_or_dir)
+    if not (d / "airlab.json").is_file():
+        d = projects_root() / name_or_dir
+    cfg_path = d / "airlab.json"
+    if not cfg_path.is_file():
+        raise ProjectError(f"no airlab project {name_or_dir!r} (looked for {cfg_path}); "
+                           "create one with `airlab init`")
+    cfg = json.loads(cfg_path.read_text())
+    return Project(dir=d.resolve(), name=cfg["name"], notebook=cfg["notebook"],
+                   launcher=cfg.get("launcher", "python"), index_url=cfg.get("index_url"),
+                   find_links=list(cfg.get("find_links") or []))
+
+
+def list_projects() -> list[Project]:
+    root = projects_root()
+    if not root.is_dir():
+        return []
+    out = []
+    for cfg in sorted(root.glob("*/airlab.json")):
+        try:
+            out.append(load(str(cfg.parent)))
+        except (ProjectError, ValueError, KeyError):
+            continue
+    return out
+
+
+# ── workload.yaml ─────────────────────────────────────────────────────────────────────────
+
+def _q(s: str) -> str:
+    """A YAML double-quoted scalar (JSON string escapes are valid YAML)."""
+    return json.dumps(s)
+
+
+def workload_yaml(name: str, notebook_rel: str, conv: nb.Conversion, accelerator: str,
+                  nodes: int, timeout_minutes: int) -> str:
+    gpus = nodes * gpus_per_node(accelerator)
+    lines = [
+        f"# AI Runtime workload for {name}, generated by `airlab init` from {notebook_rel}.",
+        "# Submit with `airlab run " + name + "`, not `databricks air run` on this file: airlab converts",
+        "# the notebook, stages it with vendor/ outside the repo, and submits the staged copy, where",
+        "# root_path \".\" is that staged directory. Field reference: `databricks air run -h config`.",
+        f"experiment_name: {name}",
+        "",
+        "compute:",
+        f"  accelerator_type: {accelerator}",
+        f"  num_accelerators: {gpus}            # nodes x GPUs per node; airlab run --nodes/--gpus override it",
+        "",
+        "environment:",
+        "  version: \"5\"             # pin it: the CLI defaults to 6 when unset",
+        "  dependencies: []          # no PyPI at run time: packages come from vendor/ (airlab deps)",
+        "",
+        "code_source:",
+        "  type: snapshot",
+        "  snapshot:",
+        "    root_path: .            # the staged directory (see the header)",
+        "",
+        f"command: bash $CODE_SOURCE_PATH/{ENTRY}",
+        "",
+    ]
+    if conv.params:
+        lines.append("parameters:                # notebook widgets; per run: airlab run --param name=value")
+        lines += [f"  {k}: {_q(v)}" for k, v in conv.params.items()]
+        lines.append("")
+    if conv.secrets:
+        lines.append("secrets:                   # dbutils.secrets.get(scope, key) calls, read by the shim")
+        lines += [f"  {env}: {scope_key}" for env, scope_key in conv.secrets.items()]
+        lines.append("")
+    lines += [
+        "max_retries: 0",
+        f"timeout_minutes: {timeout_minutes}",
+        f"mlflow_run_name: {name}",
+        "# usage_policy_name: <your team's usage policy>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def yaml_scalar(text: str, key: str) -> str | None:
+    """Value of the first `key: value` line (any indent) in a YAML file we generated. Comments dropped."""
+    m = re.search(rf"^\s*{re.escape(key)}:\s*(.*?)\s*(?:#.*)?$", text, re.M)
+    if not m:
+        return None
+    v = m.group(1).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v or None
+
+
+def yaml_block_keys(text: str, block: str) -> list[str]:
+    """Keys of a top-level mapping block (e.g. `parameters`) in a YAML file."""
+    keys, inside = [], False
+    for line in text.splitlines():
+        if re.match(rf"^{re.escape(block)}:\s*(#.*)?$", line):
+            inside = True
+            continue
+        if inside:
+            if line and not line[0].isspace() and not line.startswith("#"):
+                break
+            m = re.match(r"^\s+([^\s:#][^:]*):", line)
+            if m:
+                keys.append(m.group(1).strip().strip("\"'"))
+    return keys
+
+
+# ── init ──────────────────────────────────────────────────────────────────────────────────
+
+def init(name: str, notebook_file: Path, accelerator: str = "GPU_1xA10", nodes: int = 1,
+         launcher: str = "python", timeout_minutes: int = 60, force: bool = False,
+         root: Path | None = None) -> tuple[Project, nb.Conversion]:
+    if not NAME_RE.match(name):
+        raise ProjectError(f"project name {name!r}: use letters, digits, - and _ (max 64, AIR's rule)")
+    if launcher not in LAUNCHERS:
+        raise ProjectError(f"launcher must be one of {', '.join(LAUNCHERS)}")
+    if notebook_file.suffix == ".ipynb":
+        raise ProjectError("that's an .ipynb file; export the notebook as a Databricks source file "
+                           "(Workspace: ⋮ > Export > Source file) and pass the .py")
+    if not notebook_file.is_file():
+        raise ProjectError(f"no such notebook file: {notebook_file}")
+    with notebook_file.open(errors="replace") as f:
+        lang = nb.non_python_language(f.readline(), notebook_file.suffix)
+    if lang:
+        raise ProjectError(
+            f"{notebook_file.name} is a {lang} notebook. airlab submits Python notebooks to AIR GPU "
+            "compute; run this one in the workspace instead, e.g.:\n"
+            f"  databricks workspace import /Workspace/Users/<you>/{notebook_file.stem} "
+            f"--file {notebook_file} --format SOURCE --language {lang.upper()} --overwrite -p <profile>\n"
+            "then open it and attach a SQL warehouse or serverless compute")
+    d = (root or projects_root()) / name
+    if d.exists() and any(d.iterdir()) and not force:
+        raise ProjectError(f"{d} already exists (pass --force to refresh the notebook and regenerate files)")
+    (d / "src").mkdir(parents=True, exist_ok=True)
+    rel = f"src/{notebook_file.name}"
+    if notebook_file.resolve() != (d / rel).resolve():
+        shutil.copy2(notebook_file, d / rel)
+    conv = nb.convert((d / rel).read_text(), rel)
+    project = Project(dir=d.resolve(), name=name, notebook=rel, launcher=launcher)
+    project.save()
+    reqs = d / "requirements.txt"
+    if force and reqs.exists():
+        existing = {ln.strip() for ln in reqs.read_text().splitlines()}
+        new = [r for r in conv.requirements if r not in existing]
+        if new:
+            with reqs.open("a") as f:
+                f.write("".join(r + "\n" for r in new))
+    else:
+        header = ("# Packages beyond the AIR base environment (env v5), one per line, pip syntax.\n"
+                  "# `airlab deps` vendors only what the base doesn't already ship.\n")
+        reqs.write_text(header + "".join(r + "\n" for r in conv.requirements))
+    if not (force and project.workload.exists()):
+        project.workload.write_text(workload_yaml(name, rel, conv, accelerator, nodes, timeout_minutes))
+    (d / ".gitignore").write_text("vendor/\n.airlab/\n")
+    return project, conv
+
+
+def convert(project: Project) -> nb.Conversion:
+    return nb.convert(project.notebook_path.read_text(), project.notebook)
+
+
+# ── stage ─────────────────────────────────────────────────────────────────────────────────
+
+def entry_script(project: Project) -> str:
+    if project.launcher == "torchrun":
+        launch = ('exec "$PY" -m torch.distributed.run --nnodes="${NUM_NODES:-1}" '
+                  '--node_rank="${NODE_RANK:-0}" --master_addr="${MASTER_ADDR:-127.0.0.1}" '
+                  '--master_port="${MASTER_PORT:-29500}" --nproc_per_node="${LOCAL_WORLD_SIZE:-1}" '
+                  '--max-restarts=0 main.py')
+    else:
+        launch = 'exec "$PY" main.py'
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        f"# Generated by airlab for project {project.name}: runs the converted notebook (main.py) with",
+        "# vendored packages first on PYTHONPATH. Multi-node variables (NUM_NODES, NODE_RANK,",
+        "# MASTER_ADDR, MASTER_PORT, LOCAL_WORLD_SIZE) are injected by AI Runtime.",
+        "set -euo pipefail",
+        'cd "$CODE_SOURCE_PATH"',
+        'export PYTHONPATH="$CODE_SOURCE_PATH/vendor:$CODE_SOURCE_PATH:$CODE_SOURCE_PATH/src'
+        '${PYTHONPATH:+:$PYTHONPATH}"',
+        f"PY={AI_PYTHON}",
+        '[ -x "$PY" ] || PY="$(command -v python3 || command -v python)"',
+        f'echo "AIRLAB_START project={project.name} launcher={project.launcher} python=$PY '
+        'node=${NODE_RANK:-0}"',
+        launch,
+        "",
+    ])
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+@dataclass
+class Staged:
+    dir: Path
+    workload: Path
+    conversion: nb.Conversion
+    files: int
+    bytes: int
+
+
+def stage(project: Project) -> Staged:
+    """Build the self-contained snapshot directory for `project` (replacing any previous one)."""
+    conv = convert(project)
+    out = build_root() / project.name
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    (out / "main.py").write_text(conv.script)
+    shutil.copy2(RUNTIME, out / RUNTIME.name)
+    (out / ENTRY).write_text(entry_script(project))
+    os.chmod(out / ENTRY, 0o755)
+    # .gitignore files are left behind on purpose: the snapshot would apply them.
+    ignore = shutil.ignore_patterns(".gitignore", "__pycache__", "*.pyc", ".DS_Store")
+    src = project.dir / "src"
+    if src.is_dir():
+        shutil.copytree(src, out / "src", ignore=ignore)
+    vendor = project.dir / "vendor"
+    if vendor.is_dir():
+        shutil.copytree(vendor, out / "vendor", ignore=ignore, copy_function=_link_or_copy)
+    shutil.copy2(project.workload, out / "workload.yaml")
+    files = [p for p in out.rglob("*") if p.is_file()]
+    return Staged(out, out / "workload.yaml", conv, len(files), sum(p.stat().st_size for p in files))
+
+
+def snapshot_listing(directory: Path) -> tuple[list[str] | None, str]:
+    """Files the AIR CLI would put in the snapshot of `directory`, by its own rule.
+
+    Mirrors databricks/cli v1.20 cmd/air/snapshot_package.go snapshotFiles: `git ls-files -z
+    --cached --others --exclude-standard`, through a throwaway git dir when `directory` isn't
+    inside a repo. Returns (relative paths, note) or (None, reason) when git is unavailable."""
+    git = shutil.which("git")
+    if not git:
+        return None, "git not on PATH (the AIR CLI needs it to build snapshots too)"
+    inside = subprocess.run([git, "-C", str(directory), "rev-parse", "--is-inside-work-tree"],
+                            capture_output=True, text=True)
+    note = ""
+    with tempfile.TemporaryDirectory(prefix="airlab-snap-") as tmp:
+        if inside.returncode == 0 and inside.stdout.strip() == "true":
+            args = [git, "-C", str(directory), "ls-files", "-z", "--cached", "--others",
+                    "--exclude-standard", "--", "."]
+            note = "build directory is inside a git repo; that repo's ignore rules apply"
+        else:
+            subprocess.run([git, "--git-dir", tmp, "--work-tree", str(directory), "init", "--quiet"],
+                           check=True, capture_output=True)
+            args = [git, "--git-dir", tmp, "--work-tree", str(directory), "ls-files", "-z",
+                    "--cached", "--others", "--exclude-standard"]
+        r = subprocess.run(args, capture_output=True, cwd=directory)
+    if r.returncode != 0:
+        return None, r.stderr.decode(errors="replace").strip() or "git ls-files failed"
+    names = [n.decode() for n in r.stdout.split(b"\0") if n]
+    return [n for n in names if not os.path.basename(n).startswith("._")], note
+
+
+def dropped_from_snapshot(staged: Staged) -> tuple[list[str] | None, str]:
+    listed, note = snapshot_listing(staged.dir)
+    if listed is None:
+        return None, note
+    have = {str(p.relative_to(staged.dir)).replace(os.sep, "/")
+            for p in staged.dir.rglob("*") if p.is_file() or p.is_symlink()}
+    return sorted(have - set(listed)), note
+
+
+# ── runs log ──────────────────────────────────────────────────────────────────────────────
+
+def record_run(project: Project, entry: dict) -> None:
+    project.state.mkdir(exist_ok=True)
+    entry = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **entry}
+    with (project.state / "runs.jsonl").open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def runs(project: Project) -> list[dict]:
+    path = project.state / "runs.jsonl"
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def last_run_id(project: Project) -> str | None:
+    for r in reversed(runs(project)):
+        if r.get("run_id"):
+            return str(r["run_id"])
+    return None
