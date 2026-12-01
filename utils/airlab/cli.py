@@ -234,7 +234,7 @@ def _dry_run_remote(staged: pj.Staged, profile: str | None) -> tuple[bool, str]:
     if data and data.get("status") == "DRY_RUN_OK":
         return True, "remote dry run: DRY_RUN_OK (config valid in the workspace, nothing submitted)"
     msg = (err or {}).get("message") or raw[-400:] or f"exit {rc}"
-    return False, f"remote dry run failed: {msg}"
+    return False, f"remote dry run failed: {_auth_hint(msg, profile)}"
 
 
 def cmd_check(a) -> int:
@@ -319,7 +319,7 @@ def cmd_run(a) -> int:
         msg = (err or {}).get("message") or raw[-600:] or f"exit {rc}"
         project_run = {"status": "SUBMIT_FAILED", "overrides": ovs, "dry_run": a.dry_run, "detail": msg[:300]}
         pj.record_run(project, project_run)
-        return _err(f"submit failed: {msg}")
+        return _err(f"submit failed: {_auth_hint(msg, a.profile)}")
     status, run_id = data.get("status", ""), data.get("run_id")
     pj.record_run(project, {"status": status, "run_id": run_id, "overrides": ovs, "dry_run": a.dry_run,
                             "profile": a.profile, "dashboard_url": data.get("dashboard_url")})
@@ -334,6 +334,18 @@ def cmd_run(a) -> int:
         return 0
     subprocess.call(aircli.argv("logs", str(run_id), profile=a.profile))
     return _status(project, str(run_id), a.profile)
+
+
+def _auth_hint(msg: str, profile: str | None) -> str:
+    """Append what to do when the CLI found no credentials (usually a missing -p)."""
+    if "default credentials" not in msg and "default auth" not in msg:
+        return msg
+    if profile:
+        return (f"{msg}\n  profile {profile!r} has no usable login: "
+                f"databricks auth login --profile {profile}")
+    return (f"{msg}\n  no profile was given and there is no DEFAULT one: pass -p <profile> "
+            "(list them with `databricks auth profiles`; create one with "
+            "`databricks auth login --host <workspace url> --profile <name>`)")
 
 
 def _pflag(profile: str | None) -> str:

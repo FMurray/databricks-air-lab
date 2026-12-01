@@ -547,6 +547,21 @@ class CliFlowTest(Env):
         rc, out, _ = self.cli("run", "ft", "--print-only", "--hw", "GPU_1xH100")
         self.assertIn("compute.accelerator_type=GPU_1xH100", out)
 
+    def test_missing_credentials_point_at_the_profile_flag(self):
+        exe = self.fake("databricks", indent=2, preamble=False)
+        exe.write_text(exe.read_text().replace(
+            'if "run" in words:',
+            'if "run" in words and "-p" not in args:\n'
+            '    print("Error: default auth: cannot configure default credentials", file=sys.stderr)\n'
+            '    sys.exit(1)\nelif "run" in words:'))
+        self.init_good()
+        rc, _out, err = self.cli("run", "ft", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot configure default credentials", err)
+        self.assertIn("pass -p <profile>", err)
+        rc, out, err = self.cli("run", "ft", "--dry-run", "-p", "prof")
+        self.assertEqual(rc, 0, out + err)
+
     def test_check_blocks_errors(self):
         self.fake("databricks", indent=2, preamble=False)
         (self.tmp / "bad.py").write_text(BAD_CELLS)
