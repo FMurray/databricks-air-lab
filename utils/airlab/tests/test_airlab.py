@@ -204,6 +204,38 @@ class ConvertTest(unittest.TestCase):
         gpu = nb.convert("# Databricks notebook source\nimport torch\ndf = spark.table('t')\n")
         self.assertFalse(any("Spark/SQL job" in f.message for f in gpu.findings))
 
+    def test_restart_and_context_do_not_block(self):
+        text = textwrap.dedent('''\
+            # Databricks notebook source
+            # MAGIC %pip install emoji
+            # MAGIC %restart_python
+
+            # COMMAND ----------
+
+            # MAGIC %restart_python
+
+            # COMMAND ----------
+
+            dbutils.library.restartPython()
+            here = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+            print("HERE", here)
+            ''')
+        conv = nb.convert(text, "src/nb.py")
+        self.assertEqual(conv.errors, [])
+        self.assertEqual(conv.requirements, ["emoji"])
+        self.assertIn("# dropped: %restart_python", conv.script)
+        self.assertIn("_airlab_notebook('src/nb.py')", conv.script)
+        self.assertTrue(any("%restart_python is skipped" in f.message for f in conv.findings))
+        self.assertTrue(any("only notebookPath() works" in f.message and f.severity == nb.WARN
+                            for f in conv.findings))
+        # Run the generated script beside the shim, the way the staged directory lays it out.
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(pj.RUNTIME, tmp)
+            Path(tmp, "main.py").write_text(conv.script)
+            r = subprocess.run([sys.executable, "main.py"], cwd=tmp, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("HERE " + os.path.join(os.path.realpath(tmp), "src", "nb"), r.stdout.replace(tmp, os.path.realpath(tmp)))
+
     def test_plain_script(self):
         conv = nb.convert("print('hi')\n", "train.py")
         self.assertFalse(conv.is_notebook)
@@ -236,6 +268,24 @@ class RuntimeShimTest(unittest.TestCase):
 
     def test_flat_yaml_fallback(self):
         self.assertEqual(rt._flat_yaml('a: "1"\n# c\nb: two\n  nested: x\n'), {"a": "1", "b": "two"})
+
+    def test_notebook_context_path(self):
+        rt._airlab_notebook("src/train/finetune.py")
+        try:
+            d = rt.DBUtils()
+            path = d.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+            base = os.path.dirname(os.path.abspath(rt.__file__))
+            self.assertEqual(path, os.path.join(base, "src", "train", "finetune"))
+            self.assertEqual(os.path.dirname(path), os.path.join(base, "src", "train"))
+            self.assertEqual(d.entry_point.getDbutils().notebook().getContext().notebookPath().get(), path)
+            # The usual idiom for reaching the file system keeps working.
+            self.assertEqual("/Workspace" + path, str(path))
+            self.assertEqual(os.path.dirname("/Workspace" + path), os.path.join(base, "src", "train"))
+            self.assertEqual("prefix-" + path, "prefix-" + str(path))
+            with self.assertRaises(NotImplementedError):
+                d.notebook.entry_point.getDbutils().notebook().getContext().userName()
+        finally:
+            rt._airlab_notebook("notebook")
 
     def test_json_parameters_without_pyyaml(self):
         # The Jobs launcher writes hyperparameters.yaml as indented JSON.

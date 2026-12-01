@@ -59,6 +59,8 @@ It also prints findings, the parts of the notebook that won't behave the same un
 | `dbutils.secrets.get("scope", "key")` | added to the workload's `secrets` block, read from an env var |
 | `dbutils.notebook.exit(v)` | prints `AIRLAB_NOTEBOOK_EXIT v` and ends the script |
 | `display()` | prints |
+| `%restart_python`, `dbutils.library.restartPython()` | skipped: packages come from `vendor/`, so there is nothing to restart for |
+| `dbutils.notebook.entry_point...getContext().notebookPath().get()` | returns where the notebook sits in the run's code, `<code>/src/<name>`; its directory holds the files you put in `src/`. `"/Workspace" + path` gives the same path. Other context calls raise |
 | `%sh` | runs with bash (warning: check the commands exist in the container) |
 | `%md`, `DBTITLE` | kept as comments |
 | `%run`, `%sql` / `%scala` / `%r`, `dbutils.fs`, `dbutils.notebook.run` | **error**: import shared code as a module from `src/`; use ordinary file I/O on `/Workspace` or `/Volumes` paths |

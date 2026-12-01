@@ -11,6 +11,9 @@ touches and fails loudly on the rest:
   `secrets` block (see secret_env_name).
 - dbutils.notebook.exit(value): prints `AIRLAB_NOTEBOOK_EXIT <value>` and ends the script (exit 0).
 - dbutils.library.restartPython(): no-op (packages come from vendor/, already on PYTHONPATH).
+- dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get(): where
+  the notebook sits in the run's code, `<code>/src/<name>` (no extension, as in a workspace), so
+  a path built relative to it finds the files shipped in src/. Other context calls raise.
 - display / displayHTML: print.
 - Anything else on dbutils (fs, jobs, notebook.run, ...): raises NotImplementedError naming it.
 
@@ -131,7 +134,77 @@ class _Secrets:
         return self.get(scope, key).encode()
 
 
+_notebook_source = "notebook"
+
+
+def _airlab_notebook(source: str) -> None:
+    """Called first by the generated script: the notebook's path relative to the staged code."""
+    global _notebook_source
+    _notebook_source = source
+
+
+def notebook_path() -> str:
+    """The notebook's location in the run's code, without its extension (as a workspace path has
+    none): <directory of this file>/src/<name>. Its dirname is where src/ files were shipped."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    rel = os.path.splitext(_notebook_source)[0]
+    return _NotebookPath(os.path.join(base, *rel.split("/")))
+
+
+class _NotebookPath(str):
+    """A path string. Notebooks often write `"/Workspace" + notebookPath` to reach the file system;
+    here the path is already a real one, so that prefix is dropped."""
+
+    def __radd__(self, other):
+        if isinstance(other, str) and other.rstrip("/") == "/Workspace":
+            return str(self)
+        return str(other) + str(self)
+
+
+class _Option:
+    def __init__(self, value) -> None:
+        self._value = value
+
+    def get(self):
+        return self._value
+
+    def getOrElse(self, default=None):
+        return self._value
+
+    def isDefined(self) -> bool:
+        return True
+
+
+class _Context:
+    def notebookPath(self) -> _Option:
+        return _Option(notebook_path())
+
+    def __getattr__(self, attr: str):
+        raise NotImplementedError(f"notebook context `{attr}` isn't available under AI Runtime "
+                                  "(only notebookPath() is)")
+
+
+class _ContextNotebook:
+    def getContext(self) -> _Context:
+        return _Context()
+
+
+class _EntryPoint:
+    """`dbutils.notebook.entry_point.getDbutils().notebook().getContext()`, as far as scripts use it."""
+
+    def getDbutils(self) -> "_EntryPoint":
+        return self
+
+    def notebook(self) -> _ContextNotebook:
+        return _ContextNotebook()
+
+
 class _Notebook:
+    entry_point = _EntryPoint()
+
+    def getContext(self) -> _Context:
+        return _Context()
+
     def exit(self, value="") -> None:
         print(f"{EXIT_SENTINEL} {value}", flush=True)
         raise SystemExit(0)
@@ -162,6 +235,7 @@ class DBUtils:
         self.secrets = _Secrets()
         self.notebook = _Notebook()
         self.library = _Library()
+        self.entry_point = _EntryPoint()
 
     def __getattr__(self, attr: str):
         return _Unavailable(attr)
