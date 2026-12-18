@@ -35,6 +35,9 @@
 -- MAGIC   GuaranteedCapacityReconciler). Timeline periods start at task-run creation, so the period span includes
 -- MAGIC   queue/admission wait. setup / execution / cleanup_duration_seconds are the run's totals repeated on every
 -- MAGIC   hourly row, so they're taken once per run, not summed. `hold_basis` picks the measure; A2b shows all three.
+-- MAGIC - The wait for a node: per the same code reading, the Jobs execution time of an AIR task starts when the run is
+-- MAGIC   submitted. A run that waits for a free node reads RUNNING, and the timeline counts that time. A4 · v_job_holds
+-- MAGIC   removes it, so that the job runs and the notebook holds never count more nodes than the reservation has.
 -- MAGIC - Don't use job_run_timeline.queue_duration_seconds: the public schema documents it as queue time, but the
 -- MAGIC   system-table pipeline fills it from cleanupSec, and run_duration_seconds counts cleanup twice.
 -- MAGIC
@@ -83,7 +86,7 @@ SELECT
   <dbus_per_gpu_hour>                 AS dbus_per_gpu_hour,    -- REQUIRED: your DBU rate per GPU-hour (not committed)
   'execution'                         AS hold_basis,           -- 'execution' | 'setup_execution_cleanup' | 'span'
   90                                  AS policy_lookback_days, -- days of policy billing rows read for tags
-  160                                 AS reserved_gpus,        -- nodes x GPUs per node (Part B only)
+  160                                 AS reserved_gpus,        -- the reservation: nodes x GPUs per node (A4, A7, Part B)
   'idle_timeout'                      AS nb_hold_basis,        -- notebooks: 'idle_timeout' | 'activity' (N1)
   60                                  AS nb_idle_timeout_min,  -- notebooks: AIR session idle timeout, minutes
   8                                   AS nb_gpus               -- notebooks: GPUs per session (one node)
@@ -1890,25 +1893,53 @@ ORDER BY team
 -- MAGIC # Part A (cont.): tags and DBUs, jobs and notebooks
 -- MAGIC ## A4 · v_attributed
 -- MAGIC `v_attributed`: one row per charged unit: a reserved task run (A3) or a reserved notebook hold row (N4's
--- MAGIC `resolved_policy_id`; unit_id = session#hold). A4 and A5 read from it.
+-- MAGIC `resolved_policy_id`, with unit_id = session#hold). A4 to A7 and B1 read from it. Three cells build it.
+-- MAGIC
+-- MAGIC **`v_attributed_raw`** has the units as the audit and the timeline give them. `hold_end` is the end of the
+-- MAGIC hold. The hold of a job run is the last `hold_s` seconds before `hold_end`.
 -- MAGIC
 -- MAGIC `identity` is the job's run-as (N5 · v_run_as) or the notebook's attaching user. `team`, in order:
 -- MAGIC - 'policy use case': the unit's policy carries use cases of exactly one team (N5 · v_policy_teams).
 -- MAGIC - 'only team of user': the identity's use cases in the sheet are all one team (N5 · v_user_teams).
 -- MAGIC - 'user in several teams' / 'user not in sheet' / 'no identity': no team (NULL).
+-- MAGIC
+-- MAGIC **`v_job_holds`** has the time when each job run is on its nodes. The reservation has `reserved_gpus` /
+-- MAGIC `nb_gpus` nodes, and no more exist. But the Jobs execution time of an AIR task starts when the run is
+-- MAGIC submitted. If no node is free, the run waits, and the timeline counts that time too. So the runs can add up
+-- MAGIC to more nodes than the reservation has, and a team can get a charge for nodes that it did not have. This
+-- MAGIC cell removes that time:
+-- MAGIC 1. It finds each moment when the job runs and the notebook holds together count more nodes than the
+-- MAGIC    reservation has.
+-- MAGIC 2. At that moment, the notebook holds count first. A notebook hold starts at a successful attach, so the
+-- MAGIC    session has its node.
+-- MAGIC 3. Then the job runs count, the oldest first. A run counts if all its nodes fit in the reservation.
+-- MAGIC 4. A run that does not fit waits. That time is not in `v_job_holds`.
+-- MAGIC
+-- MAGIC Per a code reading (not verified hands-on), the scheduler gives out the nodes of a reservation in this
+-- MAGIC order. No record shows the real start of a run, so the cell can give a wait to the wrong run. The count at
+-- MAGIC each moment is correct: it is never more than the reservation.
+-- MAGIC
+-- MAGIC **`v_attributed`** is `v_attributed_raw` with the corrected hold of each job run:
+-- MAGIC - `hold_s`: the seconds on the nodes. Every cell below uses it.
+-- MAGIC - `counted_hold_s`: the hold before the correction.
+-- MAGIC - `wait_s`: the time that the correction removed. It is 0 for a notebook hold.
 
 -- COMMAND ----------
 
--- DBTITLE 1,A4 · v_attributed
-CREATE OR REPLACE TABLE v_attributed AS
+-- DBTITLE 1,A4 · v_attributed_raw
+CREATE OR REPLACE TABLE v_attributed_raw AS
 WITH units AS (
   SELECT 'job' AS workload, r.key_type, r.job_key AS workload_key, CAST(r.run_id AS STRING) AS unit_id,
-         r.run_start AS start_time, r.policy_id, r.gpus, r.gpus_assumed, r.hold_s, ra.run_as AS identity
+         r.run_start AS start_time, r.policy_id, r.gpus, r.gpus_assumed, r.hold_s, ra.run_as AS identity,
+         -- the hold ends at run_end, minus cleanup when hold_basis = 'execution'
+         timestampadd(SECOND, -CAST(IF(p.hold_basis = 'execution', COALESCE(r.cleanup_s, 0), 0) AS INT), r.run_end) AS hold_end
   FROM v_run_policy r
+  CROSS JOIN v_params p
   LEFT JOIN v_run_as ra USING (run_id)
   UNION ALL
   SELECT 'notebook', 'notebook', notebook_id, concat(session_id, '#', island),
-         hold_start, resolved_policy_id, gpus, true, hold_s, actor
+         hold_start, resolved_policy_id, gpus, true, hold_s, actor,
+         timestampadd(SECOND, CAST(hold_s AS INT), hold_start)
   FROM v_nb_session_policy_resolved
 ),
 pt AS (
@@ -1928,6 +1959,147 @@ SELECT u.*,
 FROM units u
 LEFT JOIN pt ON pt.policy_id = u.policy_id
 LEFT JOIN ut ON ut.identity_key = lower(trim(u.identity))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4 · v_job_holds
+CREATE OR REPLACE TABLE v_job_holds AS
+WITH iv AS (
+  -- one interval of whole nodes per unit: a job run, or a notebook hold with all its rows
+  SELECT a.workload, a.unit_id,
+         MIN(timestampadd(SECOND, -CAST(a.hold_s AS INT), a.hold_end)) AS start_time,
+         MAX(a.hold_end)                                               AS end_time,
+         CAST(CEIL(ROUND(SUM(a.gpus / p.nb_gpus), 6)) AS INT)          AS nodes
+  FROM v_attributed_raw a
+  CROSS JOIN v_params p
+  WHERE a.hold_s > 0 AND a.hold_end IS NOT NULL
+  GROUP BY 1, 2
+),
+ev AS (
+  SELECT start_time AS t, IF(workload = 'job', nodes, 0) AS dj, IF(workload = 'notebook', nodes, 0) AS dn FROM iv
+  UNION ALL
+  SELECT end_time, IF(workload = 'job', -nodes, 0), IF(workload = 'notebook', -nodes, 0) FROM iv
+),
+steps AS (
+  -- the two counts after every change at an instant, and the instant of the next change
+  SELECT t,
+         SUM(SUM(dj)) OVER (ORDER BY t) AS job_nodes,
+         SUM(SUM(dn)) OVER (ORDER BY t) AS nb_nodes,
+         LEAD(t) OVER (ORDER BY t)      AS next_t
+  FROM ev
+  GROUP BY t
+),
+hot AS (
+  -- the steps where the count is above the reservation
+  SELECT s.t, s.next_t, CAST(s.nb_nodes AS INT) AS nb_nodes, CAST(p.reserved_gpus / p.nb_gpus AS INT) AS cap
+  FROM steps s
+  CROSS JOIN v_params p
+  WHERE s.next_t IS NOT NULL AND s.job_nodes + s.nb_nodes > p.reserved_gpus / p.nb_gpus
+),
+present AS (
+  -- the job runs in each such step, the oldest first
+  SELECT h.t, h.next_t, h.nb_nodes, h.cap,
+         sort_array(collect_list(named_struct('start_time', j.start_time, 'unit_id', j.unit_id, 'nodes', j.nodes))) AS runs
+  FROM hot h
+  JOIN iv j ON j.workload = 'job' AND j.start_time <= h.t AND j.end_time > h.t
+  GROUP BY h.t, h.next_t, h.nb_nodes, h.cap
+),
+placed AS (
+  -- the notebook holds count first; then each run, the oldest first, counts if all its nodes fit in the reservation
+  SELECT t, next_t,
+         aggregate(runs,
+                   named_struct('used', nb_nodes, 'waiting', CAST(array() AS ARRAY<STRING>)),
+                   (acc, x) -> IF(acc.used + x.nodes <= cap,
+                                  named_struct('used', acc.used + x.nodes, 'waiting', acc.waiting),
+                                  named_struct('used', acc.used, 'waiting', concat(acc.waiting, array(x.unit_id)))),
+                   acc -> acc.waiting) AS waiting
+  FROM present
+),
+waits AS (
+  SELECT w.unit_id, p.t AS wait_start, p.next_t AS wait_end
+  FROM placed p
+  LATERAL VIEW explode(p.waiting) w AS unit_id
+),
+cuts AS (
+  -- the time before each wait step: from the end of the wait step before it, or from the start of the run
+  SELECT w.unit_id,
+         COALESCE(LAG(w.wait_end) OVER (PARTITION BY w.unit_id ORDER BY w.wait_start), j.start_time) AS start_time,
+         w.wait_start                                                                              AS end_time
+  FROM waits w
+  JOIN iv j ON j.workload = 'job' AND j.unit_id = w.unit_id
+  UNION ALL
+  -- the time after the last wait step
+  SELECT w.unit_id, MAX(w.wait_end), MAX(j.end_time)
+  FROM waits w
+  JOIN iv j ON j.workload = 'job' AND j.unit_id = w.unit_id
+  GROUP BY w.unit_id
+  UNION ALL
+  -- a run that never waits
+  SELECT j.unit_id, j.start_time, j.end_time
+  FROM iv j
+  LEFT ANTI JOIN waits w ON w.unit_id = j.unit_id
+  WHERE j.workload = 'job'
+)
+SELECT unit_id, start_time, end_time
+FROM cuts
+WHERE end_time > start_time
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4 · v_attributed
+CREATE OR REPLACE TABLE v_attributed AS
+WITH held AS (
+  SELECT unit_id, SUM(TIMESTAMPDIFF(SECOND, start_time, end_time)) AS held_s
+  FROM v_job_holds
+  GROUP BY 1
+),
+x AS (
+  SELECT r.*,
+         -- a job run keeps its time in v_job_holds; a run with no row there waited for all of its time
+         CASE WHEN r.workload = 'job' AND r.hold_s > 0 AND r.hold_end IS NOT NULL
+              THEN LEAST(COALESCE(h.held_s, 0), r.hold_s)
+              ELSE r.hold_s END AS kept_s
+  FROM v_attributed_raw r
+  LEFT JOIN held h ON r.workload = 'job' AND h.unit_id = r.unit_id
+)
+SELECT workload, key_type, workload_key, unit_id, start_time, policy_id, gpus, gpus_assumed,
+       kept_s          AS hold_s,
+       identity, hold_end, team, team_basis,
+       hold_s          AS counted_hold_s,
+       hold_s - kept_s AS wait_s
+FROM x
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A4b. Wait time taken out of the job runs
+-- MAGIC The time that `v_job_holds` removed from the job runs, per month of the run start and for all months.
+-- MAGIC - `runs_with_wait`: the runs that lost time.
+-- MAGIC - `counted_gpu_hours`: the GPU-hours before the correction.
+-- MAGIC - `wait_gpu_hours`: the GPU-hours that the correction removed.
+-- MAGIC - `gpu_hours`: the GPU-hours that the runs keep.
+-- MAGIC - `succeeded_runs_with_no_hold`: the runs that succeeded and keep no time on a node. A run cannot succeed
+-- MAGIC   without a node, so this must be 0 or near 0. A larger value means that the order is wrong for those runs.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4b. Wait time taken out of the job runs
+WITH j AS (
+  SELECT date_trunc('MONTH', a.start_time) AS mon, a.gpus, a.hold_s, a.counted_hold_s, a.wait_s, r.result_state
+  FROM v_attributed a
+  LEFT JOIN v_run_policy r ON CAST(r.run_id AS STRING) = a.unit_id
+  WHERE a.workload = 'job'
+)
+SELECT COALESCE(CAST(to_date(mon) AS STRING), 'all months')                               AS month,
+       COUNT(*)                                                                           AS task_runs,
+       SUM(IF(wait_s > 0, 1, 0))                                                          AS runs_with_wait,
+       ROUND(SUM(counted_hold_s * gpus) / 3600.0, 1)                                      AS counted_gpu_hours,
+       ROUND(SUM(wait_s * gpus) / 3600.0, 1)                                              AS wait_gpu_hours,
+       ROUND(SUM(hold_s * gpus) / 3600.0, 1)                                              AS gpu_hours,
+       SUM(IF(counted_hold_s > 0 AND hold_s = 0 AND result_state = 'SUCCEEDED', 1, 0))    AS succeeded_runs_with_no_hold
+FROM j
+GROUP BY ROLLUP(mon)
+ORDER BY 1
 
 -- COMMAND ----------
 
@@ -2066,8 +2238,8 @@ ORDER BY month DESC, gpu_hours DESC
 -- MAGIC How many reserved nodes were held at the same time: for the whole pool, and per use case, user and team. This
 -- MAGIC needs each unit's start and end, not just its hours, so `v_unit_intervals` gives every `v_attributed` row an
 -- MAGIC interval:
--- MAGIC - Job runs: `hold_s` ending at `run_end` (minus cleanup when `hold_basis` = 'execution'), so queue and setup
--- MAGIC   time at the front aren't counted as held. Runs with no `hold_s` yet are left out.
+-- MAGIC - Job runs: the time on the nodes from A4 · v_job_holds. A run that waited in the middle of its time has
+-- MAGIC   more than one row. Runs with no `hold_s` yet are left out.
 -- MAGIC - Notebook holds: `hold_start` to `hold_end` (N1).
 -- MAGIC - `nodes` = `gpus` / `nb_gpus` (GPUs per node). A notebook row's `nodes` is its share of the hold.
 -- MAGIC
@@ -2098,14 +2270,14 @@ uuc AS (
   GROUP BY 1
 ),
 t AS (
-  SELECT a.*,
-         IF(a.workload = 'job',
-            timestampadd(SECOND, -CAST(IF(p.hold_basis = 'execution', COALESCE(r.cleanup_s, 0), 0) AS INT), r.run_end),
-            timestampadd(SECOND, CAST(a.hold_s AS INT), a.start_time)) AS end_time,
-         a.gpus / p.nb_gpus                                            AS nodes
+  -- a job run has one row for each part of its time on its nodes (A4 · v_job_holds); a notebook row has its hold
+  SELECT a.workload, a.unit_id, a.identity, a.policy_id, a.team, a.team_basis, a.hold_s,
+         IF(a.workload = 'job', h.start_time, a.start_time) AS start_time,
+         IF(a.workload = 'job', h.end_time, a.hold_end)     AS end_time,
+         a.gpus / p.nb_gpus                                 AS nodes
   FROM v_attributed a
   CROSS JOIN v_params p
-  LEFT JOIN v_run_policy r ON a.workload = 'job' AND CAST(r.run_id AS STRING) = a.unit_id
+  LEFT JOIN v_job_holds h ON a.workload = 'job' AND h.unit_id = a.unit_id
 )
 SELECT t.workload, t.unit_id, t.identity, t.policy_id, t.team, t.team_basis,
        CASE WHEN puc.use_cases = 1 THEN puc.use_case
@@ -2115,7 +2287,7 @@ SELECT t.workload, t.unit_id, t.identity, t.policy_id, t.team, t.team_basis,
             WHEN uuc.use_cases > 1     THEN 'user in several use cases'
             WHEN t.identity IS NULL    THEN 'no identity'
             ELSE                            'user not in sheet' END       AS use_case_basis,
-       timestampadd(SECOND, -CAST(t.hold_s AS INT), t.end_time)           AS start_time,
+       t.start_time,
        t.end_time,
        t.nodes
 FROM t
@@ -2170,11 +2342,11 @@ WITH dims AS (
                         'team',     COALESCE(u.team, '(unknown)')) d AS dim, key
 ),
 iv AS (
-  -- one interval per unit within a key: a shared notebook hold's shares add up to at most one node
-  SELECT dim, key, unit_id, MIN(start_time) AS start_time, MAX(end_time) AS end_time,
+  -- one interval per unit and part within a key: a shared notebook hold's shares add up to at most one node
+  SELECT dim, key, unit_id, start_time, end_time,
          CEIL(ROUND(SUM(nodes), 6)) AS nodes
   FROM dims
-  GROUP BY 1, 2, 3
+  GROUP BY 1, 2, 3, 4, 5
 ),
 days AS (
   SELECT explode(sequence(to_date(since), to_date(until), INTERVAL 1 DAY)) AS day FROM v_params
@@ -2207,8 +2379,9 @@ GROUP BY 1, 2, 3
 -- MAGIC %md
 -- MAGIC ### A7b. Pool: peak nodes per day
 -- MAGIC `peak_nodes` of `reserved_nodes` (= `reserved_gpus` / `nb_gpus`). `peak_job_nodes` and `peak_nb_nodes` are each
--- MAGIC workload's own peak, not its part of the pool's peak. `over_cap` should never be true: jobs and notebooks
--- MAGIC together can't hold more than the reservation, so a true row means the hold model overcounts that day.
+-- MAGIC workload's own peak, not its part of the pool's peak. `over_cap` must be false on every day, because
+-- MAGIC A4 · v_job_holds keeps the count at or below the reservation. A true row means that the notebook holds alone
+-- MAGIC count more nodes than the reservation has.
 
 -- COMMAND ----------
 
@@ -2356,11 +2529,11 @@ la AS (
   FROM v_nb_session_policy_resolved
   GROUP BY 1
 ),
--- the pool's node count over time (whole nodes per unit, as in A7 · v_daily_peaks), cut at the midnights of the peak days
+-- the pool's node count over time (whole nodes per unit and part, as in A7 · v_daily_peaks), cut at the midnights of the peak days
 iv AS (
-  SELECT unit_id, MIN(start_time) AS start_time, MAX(end_time) AS end_time, CEIL(ROUND(SUM(nodes), 6)) AS nodes
+  SELECT unit_id, start_time, end_time, CEIL(ROUND(SUM(nodes), 6)) AS nodes
   FROM v_unit_intervals
-  GROUP BY 1
+  GROUP BY 1, 2, 3
 ),
 ev AS (
   SELECT start_time AS t, nodes AS d FROM iv
@@ -2440,16 +2613,19 @@ ORDER BY h.peak_nodes DESC, h.day DESC
 -- MAGIC
 -- MAGIC The cell finds an overcount only when the count is above the reservation. Below the reservation, the bill
 -- MAGIC cannot show an overcount.
+-- MAGIC
+-- MAGIC A4 · v_job_holds removes the part above the reservation from the job runs. So `gpu_hours_over_cap` must be
+-- MAGIC 0 here, and A4b shows what the correction removed.
 
 -- COMMAND ----------
 
 -- DBTITLE 1,A7h. Above the reservation: jobs or notebooks?
 WITH iv AS (
-  -- whole nodes per unit, as in A7 · v_daily_peaks
-  SELECT workload, unit_id, MIN(start_time) AS start_time, MAX(end_time) AS end_time,
+  -- whole nodes per unit and part, as in A7 · v_daily_peaks
+  SELECT workload, unit_id, start_time, end_time,
          CEIL(ROUND(SUM(nodes), 6)) AS nodes
   FROM v_unit_intervals
-  GROUP BY 1, 2
+  GROUP BY 1, 2, 3, 4
 ),
 act AS (
   -- a notebook hold from its first to its last activity: the session was alive, so the node was held
