@@ -1156,7 +1156,22 @@ QUALIFY ROW_NUMBER() OVER (
 
 -- MAGIC %md
 -- MAGIC ### N3a. Reserved notebook GPU-hours by policy source
--- MAGIC The inferred link: 'same user, before start' is strongest. `holds` counts (hold, notebook, user) rows.
+-- MAGIC A reserved hold has no policy of its own. N3 takes the policy from one billing line of the same notebook
+-- MAGIC that carries a policy. This cell shows where the policy of each hold came from.
+-- MAGIC
+-- MAGIC `policy_source` describes that billing line:
+-- MAGIC - 'same user' or 'other user': the line was billed to the person who held the GPUs, or to a different person.
+-- MAGIC - 'before start' or 'after start': the usage on the line began at or before the hold started, or after it.
+-- MAGIC   The hold starts at its first attach or command (`hold_start`).
+-- MAGIC
+-- MAGIC 'same user, before start' is the strongest source. It is the latest policy that this person was billed under
+-- MAGIC on this notebook before the hold began.
+-- MAGIC
+-- MAGIC A NULL `policy_source` means that the notebook has no billing line with a policy, on any product. N3 cannot
+-- MAGIC give these holds a policy. N3d shows why they have none. N4 then takes the policy from the user's use cases,
+-- MAGIC and N4b shows the result.
+-- MAGIC
+-- MAGIC `policy_row_product` is the product of that billing line. `holds` counts (hold, notebook, user) rows.
 
 -- COMMAND ----------
 
@@ -1485,14 +1500,27 @@ UNION ALL SELECT '11. NULL-policy GPU-hours, users in sheet', ROUND(SUM(null_gpu
 
 -- MAGIC %md
 -- MAGIC ### N4c. Why use cases don't map to a policy
--- MAGIC Each sheet use case by its best match against policy tags on billed usage (any row in the N4 lookback):
--- MAGIC - 1: exact, on every billing row of the policy (what `v_policy_use_cases` uses today).
--- MAGIC - 2: exact, but only on some rows: the tag was probably added or changed during the lookback.
--- MAGIC - 3: equal only after removing case, spaces and punctuation (e.g. `Fraud Detection` vs `fraud-detection`).
--- MAGIC - 4: matches a tag key, not a value.
--- MAGIC - 5: no match anywhere: the tag isn't on any billed usage, e.g. the policy didn't bill in the lookback.
--- MAGIC `tag_keys` lists the tag keys the matches were found on (keys only). If one key dominates, it's the use-case
--- MAGIC key, and N4 can match on that key only. Reads `system.billing.usage` (date literal as in N3).
+-- MAGIC N4 finds the policy of a use case by name. It compares each use case name in the sheet with the custom tags
+-- MAGIC on the AIR billing lines of each policy. This cell counts the use cases by the best match that each one got.
+-- MAGIC It shows why a use case has no policy.
+-- MAGIC
+-- MAGIC `best_match`, from strongest to weakest:
+-- MAGIC - 1: a tag value is equal to the name, and the tag is on every AIR billing line of the policy. Only these
+-- MAGIC   matches count in `v_policy_use_cases`.
+-- MAGIC - 2: a tag value is equal to the name, but the tag is on only some of the lines. The tag was probably added
+-- MAGIC   or changed during the lookback.
+-- MAGIC - 3: a tag value is equal to the name only after the removal of case, spaces and punctuation. For example,
+-- MAGIC   `Fraud Detection` and `fraud-detection`.
+-- MAGIC - 4: the name matches a tag key and no tag value.
+-- MAGIC - 5: no match. No policy has this name on an AIR billing line in the lookback.
+-- MAGIC
+-- MAGIC The columns:
+-- MAGIC - `use_cases`: the number of use cases with this best match.
+-- MAGIC - `one_policy`: the use cases that match one policy. These give one answer.
+-- MAGIC - `several_policies`: the use cases that match more than one policy.
+-- MAGIC - `tag_keys`: the tag keys that held the matches. If one key holds most of them, it is the use-case key.
+-- MAGIC
+-- MAGIC Reads `system.billing.usage` (the date literal is the same as in N3).
 
 -- COMMAND ----------
 
@@ -1675,8 +1703,23 @@ FROM r
 
 -- MAGIC %md
 -- MAGIC ### N4b. Reserved notebook GPU-hours by resolution
--- MAGIC How much each rule decides. `n3_was_null_gpu_hours` = holds N3 left without a policy; `n3_overridden_gpu_hours`
--- MAGIC = N3 had a policy the user isn't permitted to use; `guess_gpu_hours` = what the alphabetical default would add.
+-- MAGIC N3 leaves a hold without a policy when its notebook has no billing line that carries a policy. N4 then takes
+-- MAGIC the policy from the user. The sheet gives the user's use cases, and each use case gives a policy. This cell
+-- MAGIC shows how many GPU-hours each rule decided.
+-- MAGIC
+-- MAGIC Read `n3_was_null_gpu_hours` first. It counts only the hours that N3 left without a policy, so it shows where
+-- MAGIC that gap went:
+-- MAGIC - 'only permitted policy': the user has one candidate policy. These hours now have a policy.
+-- MAGIC - 'several permitted, none evidenced': the user has several candidate policies. These hours have no policy.
+-- MAGIC - 'no tagged use case': none of the user's use cases matched a policy. These hours have no policy.
+-- MAGIC - 'user not in list': the sheet does not have the user. These hours have no policy.
+-- MAGIC
+-- MAGIC The other columns:
+-- MAGIC - `gpu_hours`: all reserved notebook GPU-hours with this resolution.
+-- MAGIC - `n3_overridden_gpu_hours`: N3 found a policy that the user's use cases do not allow. N4 replaced it or
+-- MAGIC   removed it.
+-- MAGIC - `guess_gpu_hours`: the hours that the alphabetical default would decide. It stays 0 while the sheet has no
+-- MAGIC   policy names.
 
 -- COMMAND ----------
 
@@ -2247,6 +2290,223 @@ FROM v_unit_intervals u
 CROSS JOIN v_params p
 GROUP BY 1, 2, 3
 ORDER BY month DESC, gpu_hours DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A7g. What the pool held at its highest peaks
+-- MAGIC Use this cell when A7b shows a peak above `reserved_nodes`. The pool cannot hold more than the reservation, so
+-- MAGIC a higher peak means that some units are counted as held when they were not. This cell takes the five days
+-- MAGIC with the highest peak. For each day, it lists the nodes that were held at `peak_at` and puts them in groups.
+-- MAGIC Each group is one possible cause of the overcount:
+-- MAGIC - `job_nodes_on_demand_billed`: the job has on-demand GPU billing lines during the run. The run was probably
+-- MAGIC   not on the reservation. Part A finds reserved jobs by accelerator only, and does not do this check.
+-- MAGIC - `job_nodes_gpus_assumed`: the task spec gave no GPU count, so the run counts as one node.
+-- MAGIC - `job_nodes_over_24h`: the run held its nodes for more than 24 hours. A run that waits for capacity can look
+-- MAGIC   like a run that holds it.
+-- MAGIC - `nb_nodes_idle_tail`: the last activity of the hold was before `peak_at`. The hold counts only because of
+-- MAGIC   the idle timeout after the last activity.
+-- MAGIC - `nb_nodes_attach_only`: the hold has an attach and no command. If the session did not get its GPUs, the
+-- MAGIC   hold is not real.
+-- MAGIC - `nb_nodes_over_24h`: the hold is longer than 24 hours.
+-- MAGIC
+-- MAGIC A node can be in more than one group. `job_nodes` + `nb_nodes` is equal to `peak_nodes`.
+-- MAGIC
+-- MAGIC Two columns give a value for the whole day:
+-- MAGIC - `minutes_over_cap`: the time on that day when the count was above `reserved_nodes`. A few minutes mean
+-- MAGIC   that holds overlap at their ends. Hours mean that the count has units that did not hold a reserved node.
+-- MAGIC - `on_demand_nodes_billed`: the on-demand GPU usage that was billed at `peak_at`, as a number of 8-GPU nodes
+-- MAGIC   at `dbus_per_gpu_hour`. It reads the billing lines with no notebook ID in all workspaces, and it does not
+-- MAGIC   need a job ID on the line. If it is near `peak_nodes` minus `reserved_nodes`, on-demand runs are probably
+-- MAGIC   in the count.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7g. What the pool held at its highest peaks
+WITH pk AS (
+  SELECT day, peak_at, peak_nodes
+  FROM v_daily_peaks
+  WHERE dim = 'pool'
+  ORDER BY peak_nodes DESC, day DESC
+  LIMIT 5
+),
+held AS (
+  SELECT pk.day, pk.peak_at, pk.peak_nodes, u.workload, u.unit_id,
+         CEIL(ROUND(SUM(u.nodes), 6)) AS nodes,
+         MIN(u.start_time)            AS start_time,
+         MAX(u.end_time)              AS end_time
+  FROM pk
+  JOIN v_unit_intervals u ON u.start_time <= pk.peak_at AND u.end_time > pk.peak_at
+  GROUP BY 1, 2, 3, 4, 5
+),
+od AS (
+  -- job runs held at a peak that have on-demand GPU billing lines for the same job during the run
+  SELECT DISTINCT h.day, h.unit_id
+  FROM held h
+  JOIN v_run_policy r ON h.workload = 'job' AND CAST(r.run_id AS STRING) = h.unit_id
+  JOIN v_nb_gpu_billing b
+    ON CAST(b.job_id AS STRING) = CAST(r.job_id AS STRING)
+   AND b.usage_end_time   > h.start_time
+   AND b.usage_start_time < h.end_time
+),
+la AS (
+  SELECT concat(session_id, '#', island) AS unit_id,
+         MAX(last_activity) AS last_activity,
+         MAX(hold_commands) AS hold_commands
+  FROM v_nb_session_policy_resolved
+  GROUP BY 1
+),
+-- the pool's node count over time (whole nodes per unit, as in A7 · v_daily_peaks), cut at the midnights of the peak days
+iv AS (
+  SELECT unit_id, MIN(start_time) AS start_time, MAX(end_time) AS end_time, CEIL(ROUND(SUM(nodes), 6)) AS nodes
+  FROM v_unit_intervals
+  GROUP BY 1
+),
+ev AS (
+  SELECT start_time AS t, nodes AS d FROM iv
+  UNION ALL
+  SELECT end_time, -nodes FROM iv
+  UNION ALL
+  SELECT CAST(day AS TIMESTAMP), 0 FROM pk
+  UNION ALL
+  SELECT CAST(date_add(day, 1) AS TIMESTAMP), 0 FROM pk
+),
+steps AS (
+  -- the node count after every change at an instant, and the instant of the next change
+  SELECT t, SUM(SUM(d)) OVER (ORDER BY t) AS nodes_held, LEAD(t) OVER (ORDER BY t) AS next_t
+  FROM ev
+  GROUP BY t
+),
+oc AS (
+  SELECT to_date(s.t) AS day, SUM(TIMESTAMPDIFF(SECOND, s.t, s.next_t)) / 60.0 AS minutes_over_cap
+  FROM steps s
+  CROSS JOIN v_params p
+  WHERE s.nodes_held > p.reserved_gpus / p.nb_gpus
+  GROUP BY 1
+),
+odp AS (
+  -- on-demand GPU DBUs per hour at peak_at on lines with no notebook ID, any workspace, as 8-GPU nodes
+  SELECT pk.day,
+         SUM(b.usage_quantity / GREATEST(TIMESTAMPDIFF(SECOND, b.usage_start_time, b.usage_end_time) / 3600.0, 1.0 / 60))
+           / MAX(p.nb_gpus * p.dbus_per_gpu_hour) AS on_demand_nodes_billed
+  FROM pk
+  JOIN v_nb_gpu_billing b
+    ON b.notebook_id IS NULL
+   AND b.usage_start_time <= pk.peak_at
+   AND b.usage_end_time   >  pk.peak_at
+  CROSS JOIN v_params p
+  GROUP BY 1
+)
+SELECT h.day, h.peak_at, h.peak_nodes,
+       CAST(MAX(p.reserved_gpus / p.nb_gpus) AS INT)                                                    AS reserved_nodes,
+       CAST(ROUND(COALESCE(MAX(oc.minutes_over_cap), 0)) AS INT)                                        AS minutes_over_cap,
+       CAST(SUM(IF(h.workload = 'job', h.nodes, 0)) AS INT)                                             AS job_nodes,
+       CAST(SUM(IF(h.workload = 'notebook', h.nodes, 0)) AS INT)                                        AS nb_nodes,
+       CAST(SUM(IF(od.unit_id IS NOT NULL, h.nodes, 0)) AS INT)                                         AS job_nodes_on_demand_billed,
+       ROUND(COALESCE(MAX(odp.on_demand_nodes_billed), 0), 1)                                           AS on_demand_nodes_billed,
+       CAST(SUM(IF(h.workload = 'job' AND r.gpus_assumed, h.nodes, 0)) AS INT)                          AS job_nodes_gpus_assumed,
+       CAST(SUM(IF(h.workload = 'job' AND TIMESTAMPDIFF(HOUR, h.start_time, h.end_time) >= 24, h.nodes, 0)) AS INT)      AS job_nodes_over_24h,
+       CAST(SUM(IF(h.workload = 'notebook' AND la.last_activity < h.peak_at, h.nodes, 0)) AS INT)       AS nb_nodes_idle_tail,
+       CAST(SUM(IF(h.workload = 'notebook' AND la.hold_commands = 0, h.nodes, 0)) AS INT)               AS nb_nodes_attach_only,
+       CAST(SUM(IF(h.workload = 'notebook' AND TIMESTAMPDIFF(HOUR, h.start_time, h.end_time) >= 24, h.nodes, 0)) AS INT) AS nb_nodes_over_24h
+FROM held h
+CROSS JOIN v_params p
+LEFT JOIN od ON od.day = h.day AND od.unit_id = h.unit_id
+LEFT JOIN v_run_policy r ON h.workload = 'job' AND CAST(r.run_id AS STRING) = h.unit_id
+LEFT JOIN la ON h.workload = 'notebook' AND la.unit_id = h.unit_id
+LEFT JOIN oc ON oc.day = h.day
+LEFT JOIN odp ON odp.day = h.day
+GROUP BY 1, 2, 3
+ORDER BY h.peak_nodes DESC, h.day DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A7h. Above the reservation: jobs or notebooks?
+-- MAGIC The bill pays for `reserved_nodes` at every moment. When jobs and notebooks together count more nodes than
+-- MAGIC that, the part above the reservation is an overcount. This cell measures that part in GPU-hours, per month,
+-- MAGIC and shows which side it can come from. Units count as whole nodes, as in A7b.
+-- MAGIC
+-- MAGIC - `gpu_hours_counted`: all GPU-hours that jobs and notebooks count.
+-- MAGIC - `gpu_hours_over_cap`: the GPU-hours above the reservation. The overcount is at least this large.
+-- MAGIC - `jobs_alone_over_cap`: the GPU-hours above the reservation when only jobs count. This part comes from jobs.
+-- MAGIC - `notebooks_alone_over_cap`: the same when only notebooks count. This part comes from notebooks.
+-- MAGIC - `job_side_min`: the GPU-hours above the reservation when a notebook hold counts only from its first activity
+-- MAGIC   to its last activity. The session was alive in that time, so the node was held. Jobs cause at least this
+-- MAGIC   much of the overcount.
+-- MAGIC - `notebook_side_max`: `gpu_hours_over_cap` minus `job_side_min`. This part is above the reservation only
+-- MAGIC   because of the idle timeout after the last activity. Notebooks cause at most this much, and jobs can
+-- MAGIC   cause it too.
+-- MAGIC
+-- MAGIC The cell finds an overcount only when the count is above the reservation. Below the reservation, the bill
+-- MAGIC cannot show an overcount.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7h. Above the reservation: jobs or notebooks?
+WITH iv AS (
+  -- whole nodes per unit, as in A7 · v_daily_peaks
+  SELECT workload, unit_id, MIN(start_time) AS start_time, MAX(end_time) AS end_time,
+         CEIL(ROUND(SUM(nodes), 6)) AS nodes
+  FROM v_unit_intervals
+  GROUP BY 1, 2
+),
+act AS (
+  -- a notebook hold from its first to its last activity: the session was alive, so the node was held
+  SELECT concat(session_id, '#', island) AS unit_id, MIN(hold_start) AS start_time, MAX(activity_end) AS end_time
+  FROM v_nb_session_policy_resolved
+  GROUP BY 1
+),
+ev AS (
+  -- three counts over time: job nodes, notebook nodes, and notebook nodes between first and last activity
+  SELECT start_time AS t, IF(workload = 'job', nodes, 0) AS dj, IF(workload = 'notebook', nodes, 0) AS dn, 0 AS da
+  FROM iv
+  UNION ALL
+  SELECT end_time, IF(workload = 'job', -nodes, 0), IF(workload = 'notebook', -nodes, 0), 0
+  FROM iv
+  UNION ALL
+  SELECT a.start_time, 0, 0, i.nodes
+  FROM act a JOIN iv i ON i.workload = 'notebook' AND i.unit_id = a.unit_id
+  WHERE a.end_time > a.start_time
+  UNION ALL
+  SELECT LEAST(a.end_time, i.end_time), 0, 0, -i.nodes
+  FROM act a JOIN iv i ON i.workload = 'notebook' AND i.unit_id = a.unit_id
+  WHERE a.end_time > a.start_time
+  UNION ALL
+  -- a zero marker at each midnight, so that no step runs into the next month
+  SELECT CAST(d.day AS TIMESTAMP), 0, 0, 0
+  FROM (SELECT explode(sequence(to_date(since), to_date(until), INTERVAL 1 DAY)) AS day FROM v_params) d
+),
+steps AS (
+  -- the three counts after every change at an instant, and the instant of the next change
+  SELECT t,
+         SUM(SUM(dj)) OVER (ORDER BY t) AS job_nodes,
+         SUM(SUM(dn)) OVER (ORDER BY t) AS nb_nodes,
+         SUM(SUM(da)) OVER (ORDER BY t) AS nb_active_nodes,
+         LEAD(t) OVER (ORDER BY t)      AS next_t
+  FROM ev
+  GROUP BY t
+),
+seg AS (
+  SELECT date_trunc('MONTH', s.t)                                  AS mon,
+         TIMESTAMPDIFF(SECOND, s.t, s.next_t) / 3600.0 * p.nb_gpus AS gpu_h,  -- GPU-hours of one node in this step
+         s.job_nodes, s.nb_nodes, s.nb_active_nodes,
+         p.reserved_gpus / p.nb_gpus                               AS cap
+  FROM steps s
+  CROSS JOIN v_params p
+  WHERE s.next_t IS NOT NULL
+)
+SELECT COALESCE(CAST(to_date(mon) AS STRING), 'all months')                              AS month,
+       ROUND(SUM(gpu_h * (job_nodes + nb_nodes)), 1)                                     AS gpu_hours_counted,
+       ROUND(SUM(gpu_h * GREATEST(job_nodes + nb_nodes - cap, 0)), 1)                    AS gpu_hours_over_cap,
+       ROUND(SUM(gpu_h * GREATEST(job_nodes - cap, 0)), 1)                               AS jobs_alone_over_cap,
+       ROUND(SUM(gpu_h * GREATEST(nb_nodes - cap, 0)), 1)                                AS notebooks_alone_over_cap,
+       ROUND(SUM(gpu_h * GREATEST(job_nodes + nb_active_nodes - cap, 0)), 1)             AS job_side_min,
+       ROUND(SUM(gpu_h * (GREATEST(job_nodes + nb_nodes - cap, 0)
+                          - GREATEST(job_nodes + nb_active_nodes - cap, 0))), 1)         AS notebook_side_max
+FROM seg
+GROUP BY ROLLUP(mon)
+ORDER BY 1
 
 -- COMMAND ----------
 
