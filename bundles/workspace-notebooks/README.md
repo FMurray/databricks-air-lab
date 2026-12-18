@@ -23,7 +23,8 @@ at `/Workspace/Users/<you>/AIR GPU usage.lvdash.json`:
 /Workspace/Users/<you>/
   AIR GPU usage.lvdash.json          dashboard (published)
   databricks-air-lab/utils/billing/
-    reserved_gpu_attribution         SQL notebook, with Python chart cells
+    reserved_gpu_attribution         SQL notebook
+    figures/                         example figures that the notebook shows
     reserved_gpu_attribution_pyspark Python notebook
     air_sessions_probe               Python notebook
     queries.py, reserved_gpu_dashboard.sql, ...  workspace files
@@ -42,9 +43,9 @@ serverless SQL warehouse is the best fit. Without `warehouse_id`, deploy copies 
 Without `catalog` and `schema`, the dashboard keeps placeholder names: type the two names in the Catalog and Schema
 boxes on the dashboard.
 
-Open a notebook, attach serverless compute, and Run all. `reserved_gpu_attribution` has Python cells that draw charts
-of its tables, so it needs serverless compute or a cluster. A SQL warehouse runs its SQL cells, and gives an error at
-each chart cell. The attribution notebooks need SELECT on `system.access.audit`, `system.billing.usage` and
+Open a notebook, attach a SQL warehouse or serverless compute, and Run all. The chart cells of
+`reserved_gpu_attribution` are SQL, so they run on a SQL warehouse too. Four of its description cells show an example
+figure from `figures/`. The attribution notebooks need SELECT on `system.access.audit`, `system.billing.usage` and
 `system.lakeflow.*`. The dashboard needs SELECT on the notebook's scratch schema.
 
 ## Same config as `databricks bundle`
