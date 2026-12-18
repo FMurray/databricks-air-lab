@@ -42,8 +42,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "databricks.yml"
+GENIE_CONFIG = HERE / "genie.yml"
 # Bundle variables that set the default of the dashboard's dataset parameter with the same keyword.
 DASHBOARD_PARAMS = ("catalog", "schema")
+CATALOG_TOKEN = "__CATALOG__"
+SCHEMA_TOKEN = "__SCHEMA__"
 # Extension -> (first line that marks a source-format notebook, notebook language)
 HEADERS = {".py": ("# Databricks notebook source", "PYTHON"), ".sql": ("-- Databricks notebook source", "SQL"),
            ".scala": ("// Databricks notebook source", "SCALA"), ".r": ("# Databricks notebook source", "R")}
@@ -80,12 +83,25 @@ class DashboardSpec:
 
 
 @dataclass(frozen=True)
+class GenieSpaceSpec:
+    key: str
+    title: str
+    description: str
+    file: Path
+    parent_path: str        # without /Workspace
+    warehouse_id: str | None
+    catalog: str | None
+    schema: str | None
+
+
+@dataclass(frozen=True)
 class Plan:
     user: str
     root: str               # notebooks folder, without /Workspace
     sync_dirs: list[str]    # remote folders mirrored from sync.paths (stale files are deleted under these)
     uploads: list[Upload]
     dashboards: list[DashboardSpec]
+    genie_spaces: list[GenieSpaceSpec] = ()
 
 
 def ws_path(path: str) -> str:
@@ -173,8 +189,15 @@ def classify(local: Path, remote: str) -> Upload:
     return Upload(local, remote, "FILE", None)
 
 
+def load_genie_config(bundle_dir: Path = HERE) -> dict:
+    path = bundle_dir / GENIE_CONFIG.name
+    if not path.exists():
+        return {}
+    return load_config(path) or {}
+
+
 def build_plan(cfg: dict, user: str, cli_vars: dict[str, str], target: str = "user",
-               bundle_dir: Path = HERE) -> Plan:
+               bundle_dir: Path = HERE, genie_cfg: dict | None = None) -> Plan:
     ctx = resolve_context(cfg, user, cli_vars, target)
     root = ws_path(interpolate((cfg.get("workspace") or {}).get("file_path")
                                or f"/Workspace/Users/{user}/.bundle/{cfg['bundle']['name']}/{target}/files", ctx))
@@ -200,7 +223,34 @@ def build_plan(cfg: dict, user: str, cli_vars: dict[str, str], target: str = "us
             parent_path=ws_path(interpolate(d.get("parent_path") or f"/Workspace/Users/{user}", ctx)),
             warehouse_id=warehouse or None, embed_credentials=bool(d.get("embed_credentials", False)),
             params=tuple((k, ctx[f"var.{k}"]) for k in DASHBOARD_PARAMS if f"var.{k}" in ctx)))
-    return Plan(user, root, sorted(set(sync_dirs)), uploads, dashboards)
+    gcfg = load_genie_config(bundle_dir) if genie_cfg is None else genie_cfg
+    genie_spaces = []
+    for key, g in (gcfg.get("genie_spaces") or {}).items():
+        try:
+            warehouse = interpolate(g.get("warehouse_id"), ctx)
+        except ConfigError:
+            warehouse = None
+        genie_spaces.append(GenieSpaceSpec(
+            key=key,
+            title=interpolate(g["title"], ctx),
+            description=interpolate(g.get("description") or "", ctx),
+            file=(bundle_dir / g["file_path"]).resolve(),
+            parent_path=ws_path(interpolate(g.get("parent_path") or f"/Workspace/Users/{user}", ctx)),
+            warehouse_id=warehouse or None,
+            catalog=ctx.get("var.catalog") or None,
+            schema=ctx.get("var.schema") or None,
+        ))
+    return Plan(user, root, sorted(set(sync_dirs)), uploads, dashboards, genie_spaces)
+
+
+def render_genie_space(serialized: str, catalog: str, schema: str) -> str:
+    """Substitute catalog/schema placeholders into a serialized_space v2 template."""
+    rendered = serialized.replace(CATALOG_TOKEN, catalog).replace(SCHEMA_TOKEN, schema)
+    obj = json.loads(rendered)
+    tables = (obj.get("data_sources") or {}).get("tables")
+    if isinstance(tables, list):
+        tables.sort(key=lambda t: t["identifier"])
+    return json.dumps(obj, separators=(",", ":"))
 
 
 def with_parameter_defaults(serialized: str, values: dict[str, str]) -> str:
@@ -251,7 +301,27 @@ def dashboard_id(w, d: DashboardSpec) -> str | None:
         return None
 
 
+def genie_space_id(w, g: GenieSpaceSpec) -> str | None:
+    """Find an existing Genie space by parent_path + title (paginated)."""
+    token = None
+    fallback: list[str] = []
+    while True:
+        resp = w.genie.list_spaces(page_size=100, page_token=token)
+        for s in resp.spaces or []:
+            if s.title != g.title:
+                continue
+            if s.parent_path and ws_path(s.parent_path) == g.parent_path:
+                return s.space_id
+            if not s.parent_path:
+                fallback.append(s.space_id)
+        token = resp.next_page_token
+        if not token:
+            break
+    return fallback[0] if len(fallback) == 1 else None
+
+
 def deploy(w, plan: Plan) -> list[str]:
+    from databricks.sdk.errors import BadRequest, NotFound
     from databricks.sdk.service.dashboards import Dashboard
     from databricks.sdk.service.workspace import ImportFormat, Language
 
@@ -290,6 +360,45 @@ def deploy(w, plan: Plan) -> list[str]:
             out.append("  The dashboard reads the tables of the notebook reserved_gpu_attribution. Pass "
                        + " ".join(f"--var {k}=<{k}>" for k in missing)
                        + " (its scratch schema), or set the Catalog and Schema parameters on the dashboard.")
+    for g in plan.genie_spaces:
+        if not g.warehouse_id:
+            out.append(f"Genie space {g.title!r} skipped: pass --var warehouse_id=<id> (Pro or Serverless SQL warehouse)")
+            continue
+        if not g.catalog or not g.schema:
+            out.append(f"Genie space {g.title!r} skipped: pass --var catalog=<catalog> --var schema=<schema> "
+                       "(the scratch schema of reserved_gpu_genie_layer)")
+            continue
+        serialized = render_genie_space(g.file.read_text(), g.catalog, g.schema)
+        parent = "/Workspace" + g.parent_path
+        w.workspace.mkdirs(g.parent_path)
+        try:
+            sid = genie_space_id(w, g)
+            if sid:
+                w.genie.update_space(
+                    sid,
+                    title=g.title,
+                    description=g.description,
+                    warehouse_id=g.warehouse_id,
+                    serialized_space=serialized,
+                )
+            else:
+                sid = w.genie.create_space(
+                    warehouse_id=g.warehouse_id,
+                    serialized_space=serialized,
+                    title=g.title,
+                    description=g.description,
+                    parent_path=parent,
+                ).space_id
+            out.append(f"Genie space ready:   {w.config.host.rstrip('/')}/genie/rooms/{sid}")
+        except (NotFound, BadRequest) as e:
+            msg = str(e)
+            if any(tok in msg.lower() for tok in ("not found", "does not exist", "mv_gpu_", "g_daily_peaks")):
+                out.append(
+                    f"Genie space {g.title!r} skipped: serving views not found in {g.catalog}.{g.schema}. "
+                    "Run utils/billing/reserved_gpu_genie_layer in the workspace first, then re-run deploy.py."
+                )
+            else:
+                raise
     return out
 
 
@@ -306,6 +415,14 @@ def validate(w, plan: Plan) -> list[str]:
         out += [f"dashboard: /Workspace{d.path} (would be {state} and published)", f"  warehouse: {warehouse}",
                 f"  reads the notebook's tables in: {tables}",
                 f"  embed_credentials: {str(d.embed_credentials).lower()}"]
+    for g in plan.genie_spaces:
+        state = "updated" if genie_space_id(w, g) else "created"
+        warehouse = g.warehouse_id or "NOT SET (deploy skips it: pass --var warehouse_id=<id>)"
+        tables = (f"{g.catalog}.{g.schema}" if g.catalog and g.schema
+                  else "NOT SET (deploy skips it: pass --var catalog=<catalog> --var schema=<schema>)")
+        out += [f"genie:     {g.title!r} in /Workspace{g.parent_path} (would be {state})",
+                f"  warehouse: {warehouse}",
+                f"  reads the serving views in: {tables}"]
     return out
 
 
@@ -313,9 +430,11 @@ def remove(w, plan: Plan, yes: bool) -> tuple[int, list[str]]:
     legacy = [f"/Users/{plan.user}/.bundle/{name}" for name in LEGACY_STATE]
     targets = [plan.root] + legacy
     dashes = [(d, dashboard_id(w, d)) for d in plan.dashboards]
+    spaces = [(g, genie_space_id(w, g)) for g in plan.genie_spaces]
     if not yes:
         what = [f"/Workspace{plan.root} and everything in it"]
         what += [f"the dashboard /Workspace{d.path}" for d, did in dashes if did]
+        what += [f"the Genie space {g.title!r}" for g, sid in spaces if sid]
         print("Delete " + ", ".join(what) + ", plus any old bundle deploy state? [y/N] ", end="", flush=True)
         if sys.stdin.readline().strip().lower() != "y":
             return 1, ["Nothing deleted."]
@@ -330,6 +449,10 @@ def remove(w, plan: Plan, yes: bool) -> tuple[int, list[str]]:
         if did:
             w.lakeview.trash(did)
             out.append(f"Trashed dashboard /Workspace{d.path}")
+    for g, sid in spaces:
+        if sid:
+            w.genie.trash_space(sid)
+            out.append(f"Trashed Genie space {g.title!r}")
     return 0, out or ["Nothing to delete."]
 
 

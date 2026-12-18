@@ -1,0 +1,18 @@
+# Genie Agent definitions read by deploy.py. Kept in a sidecar file so `databricks bundle` on
+# CLI 1.20 still validates and deploys databricks.yml without hitting an unknown resource key.
+#
+# The serialized_space JSON is built by build_genie_space.py. At deploy time, deploy.py replaces
+# __CATALOG__ and __SCHEMA__ with --var catalog=<catalog> and --var schema=<schema> (the scratch
+# schema populated by reserved_gpu_attribution and reserved_gpu_genie_layer).
+genie_spaces:
+  air_gpu_capacity:
+    title: AIR GPU capacity and usage
+    description: >-
+      Reserved AIR GPU pool analytics for FinOps and platform administrators. Covers team and
+      use-case capacity share, workload size and duration distributions, US Eastern and India
+      Standard Time usage profiles, pool saturation, modeled admission wait, and off-peak
+      shiftability across the flat 20-node (160 GPU) reservation.
+    file_path: ./src/air_gpu_capacity.geniespace.json
+    warehouse_id: ${var.warehouse_id}
+    # Next to your user folder rather than inside databricks-air-lab/, which `deploy.py remove` deletes whole.
+    parent_path: /Workspace/Users/${workspace.current_user.userName}

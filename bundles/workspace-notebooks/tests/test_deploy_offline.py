@@ -54,6 +54,7 @@ def _load(name: str, path: Path):
 
 
 build = _load("build_dashboard", BUNDLE / "build_dashboard.py")
+build_genie = _load("build_genie_space", BUNDLE / "build_genie_space.py")
 
 
 class FakeWorkspace:
@@ -62,6 +63,8 @@ class FakeWorkspace:
         self.objects: dict[str, dict] = {}
         self.dashboards: dict[str, dict] = {}   # dashboard_id -> dashboard
         self.published: dict[str, dict] = {}    # dashboard_id -> published state
+        self.genie_spaces: dict[str, dict] = {} # space_id -> genie space
+        self.genie_missing_tables = False
         self.unhandled: list[str] = []
         self.lock = threading.Lock()
         self.mkdirs(f"/Users/{USER}")
@@ -171,6 +174,50 @@ class FakeWorkspace:
             return 200, {}
         return None
 
+    def genie(self, method: str, path: str, js: dict) -> tuple[int, dict] | None:
+        m = re.fullmatch(r"/api/2\.0/genie/spaces(?:/([^/]+))?", path)
+        if not m:
+            return None
+        sid = m.group(1)
+        if sid is None and method == "GET":
+            active = [s for s in self.genie_spaces.values() if not s.get("_trashed")]
+            return 200, {"spaces": active}
+        if sid is None and method == "POST":
+            if self.genie_missing_tables:
+                return 400, {"error_code": "BAD_REQUEST",
+                             "message": "TABLE_OR_VIEW_NOT_FOUND: mv_gpu_workloads does not exist"}
+            sid = uuid.uuid4().hex[:32]
+            space = {
+                "space_id": sid,
+                "title": js.get("title", ""),
+                "description": js.get("description", ""),
+                "parent_path": js.get("parent_path", ""),
+                "warehouse_id": js.get("warehouse_id", ""),
+                "serialized_space": js.get("serialized_space", ""),
+            }
+            self.genie_spaces[sid] = space
+            return 200, space
+        s = self.genie_spaces.get(sid or "")
+        if s is None or s.get("_trashed"):
+            return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": f"space {sid}"}
+        if method == "GET":
+            return 200, s
+        if method == "PATCH":
+            if self.genie_missing_tables:
+                return 400, {"error_code": "BAD_REQUEST",
+                             "message": "TABLE_OR_VIEW_NOT_FOUND: mv_gpu_workloads does not exist"}
+            for k in ("title", "description", "warehouse_id", "serialized_space", "parent_path"):
+                if k in js:
+                    s[k] = js[k]
+            return 200, s
+        if method == "DELETE":
+            s["_trashed"] = True
+            return 200, {}
+        return None
+
+    def active_genie(self) -> list[dict]:
+        return [s for s in self.genie_spaces.values() if not s.get("_trashed")]
+
     def active(self) -> list[dict]:
         return [d for d in self.dashboards.values() if d["lifecycle_state"] == "ACTIVE"]
 
@@ -209,6 +256,9 @@ def make_handler(ws: FakeWorkspace):
                 if p.startswith("/.well-known/") or p.startswith("/oidc/"):  # optional discovery
                     return self._send(404, {"error_code": "NOT_FOUND", "message": p})
                 out = ws.lakeview(self.command, p, js) if p.startswith("/api/2.0/lakeview/") else None
+                if out:
+                    return self._send(*out)
+                out = ws.genie(self.command, p, js) if p.startswith("/api/2.0/genie/") else None
                 if out:
                     return self._send(*out)
                 if p == "/api/2.0/workspace/get-status":
@@ -293,6 +343,93 @@ class Dashboard(unittest.TestCase):
                 self.assertLessEqual(pos["x"] + pos["width"], 6, item["widget"]["name"])
 
 
+class GenieSpace(unittest.TestCase):
+    """Schema and hygiene checks on the committed Genie space and serving-layer Metric Views."""
+
+    def test_genie_json_is_fresh(self) -> None:
+        committed = (BUNDLE / "src" / "air_gpu_capacity.geniespace.json").read_text()
+        self.assertEqual(committed, build_genie.render(), "Genie JSON is stale: run build_genie_space.py")
+
+    def test_serialized_space_v2_invariants(self) -> None:
+        d = build_genie.build()
+        self.assertEqual(d["version"], 2)
+        hex32 = re.compile(r"^[0-9a-f]{32}$")
+
+        # Tables sorted by identifier, column_configs sorted by column_name, <= 5 focused sources.
+        tables = d["data_sources"]["tables"]
+        ids = [t["identifier"] for t in tables]
+        self.assertEqual(ids, sorted(ids))
+        self.assertLessEqual(len(tables), 5)
+        for t in tables:
+            cols = [c["column_name"] for c in t.get("column_configs", [])]
+            self.assertEqual(cols, sorted(cols), t["identifier"])
+
+        # All id-keyed arrays sorted by id, 32-hex, globally unique.
+        seen_ids: set[str] = set()
+        for label, arr in [
+            ("sample_questions", d["config"]["sample_questions"]),
+            ("example_question_sqls", d["instructions"]["example_question_sqls"]),
+            ("text_instructions", d["instructions"]["text_instructions"]),
+            ("sql_snippets.filters", d["instructions"]["sql_snippets"]["filters"]),
+            ("sql_snippets.measures", d["instructions"]["sql_snippets"]["measures"]),
+        ]:
+            arr_ids = [x["id"] for x in arr]
+            self.assertEqual(arr_ids, sorted(arr_ids), f"{label} must be sorted by id")
+            for xid in arr_ids:
+                self.assertRegex(xid, hex32, f"{label} id {xid}")
+                self.assertNotIn(xid, seen_ids, f"duplicate id {xid}")
+                seen_ids.add(xid)
+
+        # Text instructions: max 1 item, < 2000 chars, required summary header.
+        ti = d["instructions"]["text_instructions"]
+        self.assertEqual(len(ti), 1)
+        body = "\n".join(ti[0]["content"])
+        self.assertLess(len(body), 2000)
+        self.assertIn("## Instructions you must follow when providing summaries", body)
+
+        # SQL snippets qualify columns with table name.
+        for snip in d["instructions"]["sql_snippets"]["filters"] + d["instructions"]["sql_snippets"]["measures"]:
+            sql = " ".join(snip["sql"])
+            self.assertIn("g_daily_peaks.", sql, snip["display_name"])
+
+        # Example SQL never mixes MEASURE() directly with OVER.
+        for ex in d["instructions"]["example_question_sqls"]:
+            sql = " ".join(ex["sql"])
+            self.assertNotRegex(sql, r"MEASURE\([^)]*\)\s+OVER\s*\(", ex["question"])
+
+    def test_metric_view_yaml_parses(self) -> None:
+        try:
+            import yaml
+        except ImportError:
+            raise unittest.SkipTest("needs pyyaml")
+        sql = (REPO / "utils" / "billing" / "reserved_gpu_genie_layer.sql").read_text()
+        blocks = re.findall(r"EXECUTE IMMEDIATE CONCAT\((.*?)\);", sql, re.S)
+        self.assertEqual(len(blocks), 3, "expected 3 Metric View DDL blocks")
+        for idx, blk in enumerate(blocks):
+            parts = []
+            for tok in re.findall(r"'(?:[^']|'')*'|current_catalog\(\)|current_schema\(\)", blk):
+                if tok == "current_catalog()":
+                    parts.append("cat")
+                elif tok == "current_schema()":
+                    parts.append("sch")
+                else:
+                    parts.append(tok[1:-1].replace("''", "'").replace("\\n", "\n"))
+            ddl = "".join(parts)
+            yaml_body = ddl.split("$$\n", 1)[1].rsplit("$$", 1)[0]
+            doc = yaml.safe_load(yaml_body)
+            self.assertEqual(str(doc["version"]), "1.1", f"mv #{idx}")
+            self.assertTrue(doc["source"].startswith("cat.sch.g_"), doc["source"])
+            self.assertTrue(doc.get("comment"), f"mv #{idx} missing top-level comment")
+            for dim in doc["dimensions"]:
+                for req in ("name", "expr", "display_name", "comment"):
+                    self.assertTrue(dim.get(req), f"mv #{idx} dim {dim.get('name')} missing {req}")
+            for meas in doc["measures"]:
+                for req in ("name", "expr", "display_name", "comment"):
+                    self.assertTrue(meas.get(req), f"mv #{idx} measure {meas.get('name')} missing {req}")
+                if "format" in meas:
+                    self.assertIn("type", meas["format"], f"mv #{idx} measure {meas['name']} format missing type")
+
+
 class Offline(unittest.TestCase):
     """A fresh fake workspace per test, and an environment that can't reach a real profile."""
 
@@ -317,6 +454,7 @@ class Offline(unittest.TestCase):
     def check_deployed(self) -> None:
         files = self.ws.files_under(HOME)
         self.assertEqual(files.get("utils/billing/reserved_gpu_attribution"), ("NOTEBOOK", "SQL"))
+        self.assertEqual(files.get("utils/billing/reserved_gpu_genie_layer"), ("NOTEBOOK", "SQL"))
         self.assertEqual(files.get("utils/billing/air_sessions_probe"), ("NOTEBOOK", "PYTHON"))
         self.assertEqual(files.get("utils/billing/air_gpu_usage.sql"), ("FILE", None))
         self.assertEqual(files.get("utils/billing/reserved_gpu_dashboard.sql"), ("FILE", None))
@@ -413,6 +551,46 @@ class DeployScript(Offline):
         out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}")
         self.assertIn("--var catalog=<catalog> --var schema=<schema>", out)
         self.assertEqual(defaults(), {(k, v) for k, _, _, v in build.PARAMS})
+
+    def test_genie_space_deploy_update_and_remove(self) -> None:
+        # Without catalog/schema, Genie space is skipped cleanly.
+        out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}")
+        self.assertIn("Genie space", out)
+        self.assertIn("skipped", out)
+        self.assertEqual(self.ws.active_genie(), [])
+
+        # With catalog + schema, Genie space is created with concrete identifiers.
+        out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}", "--var", "catalog=cat1", "--var", "schema=sch1")
+        self.assertIn("Genie space ready:", out)
+        spaces = self.ws.active_genie()
+        self.assertEqual(len(spaces), 1)
+        sid = spaces[0]["space_id"]
+        self.assertEqual(spaces[0]["warehouse_id"], WAREHOUSE)
+        self.assertNotIn("__CATALOG__", spaces[0]["serialized_space"])
+        self.assertNotIn("__SCHEMA__", spaces[0]["serialized_space"])
+        ss = json.loads(spaces[0]["serialized_space"])
+        self.assertEqual(
+            [t["identifier"] for t in ss["data_sources"]["tables"]],
+            ["cat1.sch1.g_daily_peaks", "cat1.sch1.mv_gpu_usage_hourly",
+             "cat1.sch1.mv_gpu_workloads", "cat1.sch1.mv_pool_capacity_hourly"],
+        )
+
+        # Second deploy updates the same space in place.
+        self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}", "--var", "catalog=cat2", "--var", "schema=sch2")
+        spaces = self.ws.active_genie()
+        self.assertEqual([s["space_id"] for s in spaces], [sid])
+        self.assertIn("cat2.sch2.mv_gpu_workloads", spaces[0]["serialized_space"])
+
+        # Remove trashes the Genie space as well.
+        self.ok("remove", "--yes")
+        self.assertEqual(self.ws.active_genie(), [])
+
+    def test_genie_space_skips_gracefully_before_serving_views_exist(self) -> None:
+        self.ws.genie_missing_tables = True
+        out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}", "--var", "catalog=cat1", "--var", "schema=sch1")
+        self.assertIn("serving views not found in cat1.sch1", out)
+        self.assertIn("reserved_gpu_genie_layer", out)
+        self.assertEqual(self.ws.active_genie(), [])
 
     def test_bad_variable(self) -> None:
         r = self.run_script("validate", "--var", "nope=1")

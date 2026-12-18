@@ -1,8 +1,9 @@
-# Workspace notebooks + AIR GPU usage dashboard
+# Workspace notebooks, AIR GPU usage dashboard, and Genie Agent
 
-One bundle, one command. It copies the repo's workspace-side notebooks (today: `utils/billing/`, including the
-reserved GPU attribution notebooks and the AIR sessions probe) into your own workspace folder, and creates and
-publishes the **AIR GPU usage** dashboard ([DASHBOARD.md](DASHBOARD.md)):
+One bundle, one command. It copies the repo's workspace-side notebooks (`utils/billing/`, including the reserved GPU
+attribution notebook, the Genie serving-layer notebook, and the AIR sessions probe) into your workspace folder. It
+also creates and publishes the **AIR GPU usage** dashboard ([DASHBOARD.md](DASHBOARD.md)) and provisions the
+**AIR GPU capacity and usage** Genie Agent:
 
 ```bash
 uv run bundles/workspace-notebooks/deploy.py deploy -p <profile> --var warehouse_id=<sql-warehouse-id> \
@@ -10,34 +11,46 @@ uv run bundles/workspace-notebooks/deploy.py deploy -p <profile> --var warehouse
 ```
 
 `catalog` and `schema` are the scratch schema of the notebook `reserved_gpu_attribution` (`A0 · scratch schema`).
-The dashboard reads the tables that the notebook writes there, so run the notebook first.
+The dashboard reads the `v_*` tables that `reserved_gpu_attribution` writes there. The Genie Agent reads the four
+serving views (`mv_gpu_workloads`, `mv_pool_capacity_hourly`, `mv_gpu_usage_hourly`, `g_daily_peaks`) that
+`reserved_gpu_genie_layer` builds on top of those tables.
 
-`deploy.py` uses the Databricks SDK: no Databricks CLI needed. `uv run` installs its two dependencies
+First-time Genie setup takes two deploys:
+1. Run `deploy.py deploy` to upload the notebooks and publish the dashboard. If the serving views do not exist yet in
+   `<catalog>.<schema>`, `deploy.py` skips the Genie Agent and prints a reminder.
+2. Run `reserved_gpu_attribution` (if not already run). Then open `reserved_gpu_genie_layer` on a Pro or Serverless
+   SQL warehouse, set `G0` to `<catalog>.<schema>`, and run all cells.
+3. Run the same `deploy.py deploy` command again to create or update the Genie Agent.
+
+`deploy.py` uses the Databricks SDK, so no Databricks CLI is needed. `uv run` installs its two dependencies
 (`databricks-sdk`, `pyyaml`, declared in the script) on first use, from any directory. Inside the repo's environment
 (`uv sync`), `python bundles/workspace-notebooks/deploy.py ...` works too.
 
-Notebooks land in `/Workspace/Users/<you>/databricks-air-lab/`, under the same paths as in the repo; the dashboard
-at `/Workspace/Users/<you>/AIR GPU usage.lvdash.json`:
+Notebooks land in `/Workspace/Users/<you>/databricks-air-lab/`, under the same paths as in the repo. The dashboard
+lands at `/Workspace/Users/<you>/AIR GPU usage.lvdash.json`, and the Genie Agent lands in `/Workspace/Users/<you>/`:
 
 ```text
 /Workspace/Users/<you>/
   AIR GPU usage.lvdash.json          dashboard (published)
+  AIR GPU capacity and usage         Genie Agent (created by deploy.py)
   databricks-air-lab/utils/billing/
     reserved_gpu_attribution         SQL notebook
     figures/                         example figures that the notebook shows
+    reserved_gpu_genie_layer         SQL notebook (serving tables + UC Metric Views)
     reserved_gpu_attribution_pyspark Python notebook
     air_sessions_probe               Python notebook
     queries.py, reserved_gpu_dashboard.sql, ...  workspace files
 ```
 
-Find a warehouse ID with `databricks warehouses list -p <profile>` (or SQL Warehouses > the warehouse > its URL); a
-serverless SQL warehouse is the best fit. Without `warehouse_id`, deploy copies the notebooks and skips the dashboard.
+Find a warehouse ID with `databricks warehouses list -p <profile>` (or SQL Warehouses > the warehouse > its URL).
+Genie requires a **Pro** or **Serverless** SQL warehouse. Without `warehouse_id`, deploy copies the notebooks and
+skips the dashboard and Genie Agent.
 
 | Command | Does |
 |---|---|
-| `deploy.py deploy -p <profile> --var warehouse_id=<id> --var catalog=<catalog> --var schema=<schema>` | copies or updates the notebooks; creates or updates the dashboard, points it at the notebook's scratch schema and publishes it |
-| `deploy.py validate -p <profile> --var warehouse_id=<id>` | shows what deploy would do (reads the workspace, writes nothing) |
-| `deploy.py remove -p <profile>` | deletes the notebooks folder, trashes the dashboard, and clears old `databricks bundle` deploy state (asks first; `--yes` skips the prompt) |
+| `deploy.py deploy -p <profile> --var warehouse_id=<id> --var catalog=<catalog> --var schema=<schema>` | copies or updates the notebooks; creates or updates and publishes the dashboard; creates or updates the Genie Agent |
+| `deploy.py validate -p <profile> --var warehouse_id=<id> --var catalog=<catalog> --var schema=<schema>` | shows what deploy would do (reads the workspace, writes nothing) |
+| `deploy.py remove -p <profile>` | deletes the notebooks folder, trashes the dashboard and Genie Agent, and clears old `databricks bundle` deploy state (asks first; `--yes` skips the prompt) |
 
 `BUNDLE_VAR_warehouse_id=<id>` in the environment works instead of `--var`; `destroy` is the same as `remove`.
 Without `catalog` and `schema`, the dashboard keeps placeholder names: type the two names in the Catalog and Schema
@@ -51,15 +64,22 @@ other parts do not need it. The dashboard needs SELECT on the notebook's scratch
 
 ## Same config as `databricks bundle`
 
-`deploy.py` reads `databricks.yml` in this folder: the notebooks folder (`workspace.file_path`), what to copy
-(`sync.paths`), and the dashboard resource. So with a Databricks CLI (1.20 or newer), plain
-`databricks bundle deploy -p <profile> --var warehouse_id=<id>` from this directory deploys the same thing; the CLI
-requires the warehouse ID. A dashboard either way deployed is found by its path and updated in place by the other.
-The CLI does not set the dashboard's Catalog and Schema parameters: set them on the dashboard.
+`deploy.py` reads `databricks.yml` in this folder (the notebooks folder, `sync.paths`, and the dashboard resource) and
+`genie.yml` (the Genie Agent definition). Keeping `genie.yml` outside `databricks.yml` preserves compatibility with
+Databricks CLI 1.20 (`databricks bundle deploy -p <profile> --var warehouse_id=<id>` still deploys the notebooks and
+dashboard). Use `deploy.py` when you also want the Genie Agent and automatic `catalog`/`schema` substitution.
 
-The script supports the parts of the bundle format this file uses: `${workspace.current_user.userName}` and
-`${var.*}` references, `sync.paths`, and `resources.dashboards`. It keeps no deploy state: it finds the dashboard by
-path and works out stale files by listing the synced folders.
+## Changing the Genie Agent
+
+Edit `utils/billing/reserved_gpu_genie_layer.sql` (serving tables and UC Metric Views) or `build_genie_space.py`
+(column configs, SQL snippets, example SQL, and instructions), then rebuild and deploy:
+
+```bash
+python3 bundles/workspace-notebooks/build_genie_space.py          # rewrites src/air_gpu_capacity.geniespace.json
+uv run bundles/workspace-notebooks/deploy.py deploy -p <profile> --var warehouse_id=<id> --var catalog=<catalog> --var schema=<schema>
+```
+
+Commit the SQL, the builder script, and the JSON together. The offline test fails if the JSON is out of date.
 
 ## Things to know
 

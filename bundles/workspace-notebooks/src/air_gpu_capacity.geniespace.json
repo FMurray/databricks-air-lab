@@ -1,0 +1,453 @@
+{
+  "version": 2,
+  "config": {
+    "sample_questions": [
+      {
+        "id": "38c83002efc95a49ae097ddcdff085bf",
+        "question": [
+          "Show the distribution of workload sizes and durations for jobs vs notebooks."
+        ]
+      },
+      {
+        "id": "4f3b2944fe21552f8cac9be538eb8070",
+        "question": [
+          "What teams ran the largest jobs on the reserved GPU pool?"
+        ]
+      },
+      {
+        "id": "5f3b4d7062bb58f3b8ab59eaeefa1597",
+        "question": [
+          "What is each team's share of total GPU-hours versus their share during congested hours?"
+        ]
+      },
+      {
+        "id": "688a32d1ecb652c1ad005a4cbc02643a",
+        "question": [
+          "When do teams use the pool by US Eastern and IST time of day, including evening kick-offs and overnight runs?"
+        ]
+      },
+      {
+        "id": "d2785168f3cb55b78cb3e2ec388e8d1c",
+        "question": [
+          "Which teams experienced the most modeled admission wait when the pool was full?"
+        ]
+      },
+      {
+        "id": "f3abc2738ec65e909ffdbdbce5b93179",
+        "question": [
+          "How often was the pool at full or high capacity, and how much batch capacity could shift to off-peak hours?"
+        ]
+      }
+    ]
+  },
+  "data_sources": {
+    "tables": [
+      {
+        "identifier": "__CATALOG__.__SCHEMA__.g_daily_peaks",
+        "column_configs": [
+          {
+            "column_name": "day",
+            "description": [
+              "Calendar day of the daily peak concurrency measurement."
+            ],
+            "synonyms": [
+              "date"
+            ]
+          },
+          {
+            "column_name": "dim",
+            "description": [
+              "Entity level: pool (whole pool, key='all'), workload ('job' or 'notebook'), team, use_case, or identity."
+            ],
+            "synonyms": [
+              "dimension",
+              "granularity",
+              "entity type"
+            ],
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "key",
+            "description": [
+              "Entity name within dim ('all' for pool, 'job'/'notebook' for workload, or team/use case/user)."
+            ],
+            "synonyms": [
+              "entity",
+              "name",
+              "team",
+              "use case",
+              "user"
+            ],
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "peak_at_et",
+            "description": [
+              "US Eastern timestamp when peak_nodes was reached on that day."
+            ],
+            "synonyms": [
+              "peak time"
+            ]
+          },
+          {
+            "column_name": "peak_at_utc",
+            "exclude": true
+          },
+          {
+            "column_name": "peak_nodes",
+            "description": [
+              "Maximum concurrent whole nodes held at a single instant that day. Always aggregate with MAX, never SUM."
+            ],
+            "synonyms": [
+              "peak concurrent nodes",
+              "max nodes",
+              "concurrency peak"
+            ]
+          },
+          {
+            "column_name": "peak_share_of_pool_pct",
+            "description": [
+              "Peak concurrent nodes as a percentage of reserved_nodes (0 to 100)."
+            ],
+            "synonyms": [
+              "peak pool share",
+              "peak utilization pct"
+            ]
+          },
+          {
+            "column_name": "reserved_nodes",
+            "description": [
+              "Total flat reserved nodes in the pool (20 nodes of 8 H100 GPUs)."
+            ],
+            "synonyms": [
+              "pool size",
+              "capacity nodes"
+            ]
+          }
+        ]
+      },
+      {
+        "identifier": "__CATALOG__.__SCHEMA__.mv_gpu_usage_hourly",
+        "column_configs": [
+          {
+            "column_name": "congestion_tier",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "day_of_week_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "policy_id",
+            "enable_format_assistance": true
+          },
+          {
+            "column_name": "team",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "team_basis",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "time_band_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "time_band_ist",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "use_case",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "use_case_basis",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "workload",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          }
+        ]
+      },
+      {
+        "identifier": "__CATALOG__.__SCHEMA__.mv_gpu_workloads",
+        "column_configs": [
+          {
+            "column_name": "duration_bucket",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "policy_id",
+            "enable_format_assistance": true
+          },
+          {
+            "column_name": "size_bucket",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "start_day_of_week_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "start_time_band_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "start_time_band_ist",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "team",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "team_basis",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "use_case",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "use_case_basis",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "workload",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          }
+        ]
+      },
+      {
+        "identifier": "__CATALOG__.__SCHEMA__.mv_pool_capacity_hourly",
+        "column_configs": [
+          {
+            "column_name": "congestion_tier",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "day_of_week_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "time_band_et",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          },
+          {
+            "column_name": "time_band_ist",
+            "enable_format_assistance": true,
+            "enable_entity_matching": true
+          }
+        ]
+      }
+    ]
+  },
+  "instructions": {
+    "example_question_sqls": [
+      {
+        "id": "080f34b9e17f5260972fa4ce61758213",
+        "question": [
+          "When did teams use the pool by time of day?"
+        ],
+        "sql": [
+          "SELECT team, time_band_et, time_band_ist, ROUND(MEASURE(gpu_hours), 1) AS gpu_hours, ROUND(MEASURE(congested_gpu_hours), 1) AS congested_gpu_hours, ROUND(100.0 * MEASURE(congested_share_pct), 1) AS congested_share_pct FROM __CATALOG__.__SCHEMA__.mv_gpu_usage_hourly GROUP BY ALL ORDER BY team, gpu_hours DESC"
+        ],
+        "usage_guidance": [
+          "Use mv_gpu_usage_hourly for active occupancy by US Eastern and IST time bands."
+        ]
+      },
+      {
+        "id": "5070405871845c8a97b55008c89b4abc",
+        "question": [
+          "Which teams experienced the most admission wait when the pool was full?"
+        ],
+        "sql": [
+          "SELECT team, MEASURE(workload_count) AS job_runs, MEASURE(queued_workloads) AS queued_runs, ROUND(100.0 * MEASURE(queued_rate_pct), 1) AS queued_rate_pct, ROUND(MEASURE(wait_minutes), 1) AS total_wait_minutes, ROUND(MEASURE(avg_wait_minutes_when_queued), 1) AS avg_wait_minutes_when_queued, ROUND(MEASURE(wait_gpu_hours), 1) AS wait_gpu_hours, ROUND(100.0 * MEASURE(wait_to_run_ratio), 1) AS wait_to_run_pct FROM __CATALOG__.__SCHEMA__.mv_gpu_workloads WHERE workload = 'job' GROUP BY ALL ORDER BY wait_gpu_hours DESC"
+        ],
+        "usage_guidance": [
+          "Use mv_gpu_workloads filtered to workload = 'job' for Kueue-style admission wait metrics."
+        ]
+      },
+      {
+        "id": "630b79ee531b5985813ddad010093067",
+        "question": [
+          "Which teams kick off workloads in the evening or morning, and which run overnight?"
+        ],
+        "sql": [
+          "SELECT team, workload, start_time_band_et, start_time_band_ist, ran_overnight_et, MEASURE(workload_count) AS workloads, ROUND(MEASURE(gpu_hours), 1) AS gpu_hours FROM __CATALOG__.__SCHEMA__.mv_gpu_workloads GROUP BY ALL ORDER BY gpu_hours DESC"
+        ],
+        "usage_guidance": [
+          "Use mv_gpu_workloads with start_time_band_et, start_time_band_ist, and ran_overnight_et for launch timing and overnight spans."
+        ]
+      },
+      {
+        "id": "9a96e170494356b9b2ab693114c6a980",
+        "question": [
+          "What share of pool capacity and congested-hour capacity does each team use?"
+        ],
+        "sql": [
+          "WITH team_totals AS (SELECT team, MEASURE(gpu_hours) AS gpu_hours, MEASURE(congested_gpu_hours) AS congested_gpu_hours, MEASURE(job_gpu_hours) AS job_gpu_hours, MEASURE(notebook_gpu_hours) AS notebook_gpu_hours, MEASURE(distinct_users) AS distinct_users FROM __CATALOG__.__SCHEMA__.mv_gpu_usage_hourly GROUP BY ALL) SELECT team, ROUND(gpu_hours, 1) AS gpu_hours, ROUND(100.0 * gpu_hours / NULLIF(SUM(gpu_hours) OVER (), 0), 1) AS share_of_used_pct, ROUND(congested_gpu_hours, 1) AS congested_gpu_hours, ROUND(100.0 * congested_gpu_hours / NULLIF(SUM(congested_gpu_hours) OVER (), 0), 1) AS share_of_congested_pct, ROUND(100.0 * congested_gpu_hours / NULLIF(gpu_hours, 0), 1) AS team_congested_affinity_pct, ROUND(job_gpu_hours, 1) AS job_gpu_hours, ROUND(notebook_gpu_hours, 1) AS notebook_gpu_hours, distinct_users FROM team_totals ORDER BY gpu_hours DESC"
+        ],
+        "usage_guidance": [
+          "Always compute MEASURE() aggregates in a CTE before computing share-of-total percentages with window functions."
+        ]
+      },
+      {
+        "id": "a6f14c05d29b5c00a6406245838db627",
+        "question": [
+          "What teams ran the largest jobs?"
+        ],
+        "sql": [
+          "SELECT team, MEASURE(max_nodes) AS max_nodes, ROUND(MEASURE(avg_nodes), 2) AS avg_nodes, MEASURE(large_workload_count) AS jobs_4plus_nodes, ROUND(MEASURE(large_workload_gpu_hours), 1) AS large_job_gpu_hours, ROUND(MEASURE(max_gpu_hours_single_workload), 1) AS largest_single_job_gpu_hours, ROUND(MEASURE(gpu_hours), 1) AS total_job_gpu_hours FROM __CATALOG__.__SCHEMA__.mv_gpu_workloads WHERE workload = 'job' GROUP BY ALL ORDER BY max_nodes DESC, large_job_gpu_hours DESC"
+        ],
+        "usage_guidance": [
+          "Use mv_gpu_workloads filtered to workload = 'job' to rank teams by largest node size and multi-node job footprint."
+        ]
+      },
+      {
+        "id": "b7a9c194822e5347870dfc2e16953a42",
+        "question": [
+          "Which individual users account for the largest share of pool capacity and congested-hour usage?"
+        ],
+        "sql": [
+          "WITH user_totals AS (SELECT identity, team, use_case, MEASURE(gpu_hours) AS gpu_hours, MEASURE(congested_gpu_hours) AS congested_gpu_hours, MEASURE(job_gpu_hours) AS job_gpu_hours, MEASURE(notebook_gpu_hours) AS notebook_gpu_hours FROM __CATALOG__.__SCHEMA__.mv_gpu_usage_hourly GROUP BY ALL) SELECT identity, team, use_case, ROUND(gpu_hours, 1) AS gpu_hours, ROUND(100.0 * gpu_hours / NULLIF(SUM(gpu_hours) OVER (), 0), 1) AS share_of_used_pct, ROUND(congested_gpu_hours, 1) AS congested_gpu_hours, ROUND(100.0 * congested_gpu_hours / NULLIF(SUM(congested_gpu_hours) OVER (), 0), 1) AS share_of_congested_pct, ROUND(job_gpu_hours, 1) AS job_gpu_hours, ROUND(notebook_gpu_hours, 1) AS notebook_gpu_hours FROM user_totals ORDER BY gpu_hours DESC LIMIT 20"
+        ],
+        "usage_guidance": [
+          "Compute user capacity concentration via a CTE over mv_gpu_usage_hourly so share denominators stay exact."
+        ]
+      },
+      {
+        "id": "bde5d6cbed9d5de1bdc5245c285e799e",
+        "question": [
+          "How often was the pool full and could some workloads be shifted to off-peak hours?"
+        ],
+        "sql": [
+          "SELECT time_band_et, is_weekend_et, MEASURE(total_hours) AS total_hours, MEASURE(hours_reaching_full_capacity) AS full_hours, ROUND(100.0 * MEASURE(pct_hours_reaching_full_capacity), 1) AS pct_hours_full, ROUND(100.0 * MEASURE(pct_time_at_full_capacity), 1) AS pct_time_full, ROUND(100.0 * MEASURE(pool_utilization_pct), 1) AS utilization_pct, ROUND(MEASURE(avg_spare_nodes), 2) AS avg_spare_nodes, ROUND(MEASURE(shiftable_job_gpu_hours), 1) AS shiftable_batch_gpu_hours, ROUND(MEASURE(unused_gpu_hours), 1) AS off_peak_headroom_gpu_hours FROM __CATALOG__.__SCHEMA__.mv_pool_capacity_hourly GROUP BY ALL ORDER BY is_weekend_et, pct_hours_full DESC"
+        ],
+        "usage_guidance": [
+          "Use mv_pool_capacity_hourly to compare full-capacity frequency and shiftable batch GPU-hours against spare off-peak headroom."
+        ]
+      },
+      {
+        "id": "fba3436ea740558e913e39c7047c8d8a",
+        "question": [
+          "Show the distribution of workload sizes and durations."
+        ],
+        "sql": [
+          "SELECT workload, size_bucket_order, size_bucket, duration_bucket_order, duration_bucket, MEASURE(workload_count) AS workloads, ROUND(MEASURE(gpu_hours), 1) AS gpu_hours, ROUND(MEASURE(p50_duration_hours), 2) AS p50_hours, ROUND(MEASURE(p95_duration_hours), 2) AS p95_hours FROM __CATALOG__.__SCHEMA__.mv_gpu_workloads GROUP BY ALL ORDER BY workload, size_bucket_order, duration_bucket_order"
+        ],
+        "usage_guidance": [
+          "Use mv_gpu_workloads grouped by workload, size_bucket, and duration_bucket for size and duration distributions."
+        ]
+      },
+      {
+        "id": "fd897cfb6c6152a3b0a6e4e2398814cf",
+        "question": [
+          "What were the highest concurrent node peaks per team and how often did a team hold half the pool?"
+        ],
+        "sql": [
+          "SELECT key AS team, MAX(peak_nodes) AS max_concurrent_nodes, MAX(peak_share_of_pool_pct) AS max_share_of_pool_pct, COUNT(*) AS active_days, SUM(CASE WHEN peak_nodes >= 10 THEN 1 ELSE 0 END) AS days_at_50pct_or_more FROM __CATALOG__.__SCHEMA__.g_daily_peaks WHERE dim = 'team' GROUP BY key ORDER BY max_concurrent_nodes DESC, days_at_50pct_or_more DESC"
+        ],
+        "usage_guidance": [
+          "Filter g_daily_peaks by dim and always aggregate peak_nodes with MAX, never SUM."
+        ]
+      }
+    ],
+    "sql_snippets": {
+      "filters": [
+        {
+          "id": "0ec4885f6e845e5c9805793aea041b8e",
+          "display_name": "Team daily peaks",
+          "sql": [
+            "g_daily_peaks.dim = 'team'"
+          ],
+          "synonyms": [
+            "peaks by team",
+            "team concurrency"
+          ]
+        },
+        {
+          "id": "14941a1b6d6b59abb2b80388a3df2362",
+          "display_name": "User daily peaks",
+          "sql": [
+            "g_daily_peaks.dim = 'identity'"
+          ],
+          "synonyms": [
+            "peaks by user",
+            "individual peaks"
+          ]
+        },
+        {
+          "id": "5af66bed2c43501fa9be60df8cbef72b",
+          "display_name": "Whole-pool daily peaks",
+          "sql": [
+            "g_daily_peaks.dim = 'pool'"
+          ],
+          "synonyms": [
+            "pool peaks",
+            "overall pool peak"
+          ]
+        },
+        {
+          "id": "73ec44d9721d55cd8bddd12e75389dcd",
+          "display_name": "Use-case daily peaks",
+          "sql": [
+            "g_daily_peaks.dim = 'use_case'"
+          ],
+          "synonyms": [
+            "peaks by use case",
+            "project peaks"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "id": "2e7430195d5258c69e72db4538569884",
+          "alias": "max_peak_nodes",
+          "display_name": "Max Peak Concurrent Nodes",
+          "sql": [
+            "MAX(g_daily_peaks.peak_nodes)"
+          ],
+          "synonyms": [
+            "highest concurrent nodes",
+            "peak concurrency"
+          ]
+        }
+      ]
+    },
+    "text_instructions": [
+      {
+        "id": "e1d88394aed7518db27a34dad5c066a8",
+        "content": [
+          "## PURPOSE\n- Help FinOps and platform admins analyze utilization, scheduling efficiency, and capacity balance on the flat 20-node (160 GPU) reserved AIR 8xH100 pool.\n- Assume FinOps and GPU-scheduling fluency.\n\n## DISAMBIGUATION\n- Default time of day is US Eastern (America/New_York). Some teams operate in India (Asia/Kolkata, IST). Check time_band_ist with time_band_et before treating US-Eastern overnight runs as off-peak or shiftable batch work.\n- 'Congested' means hours reaching at least 80% peak concurrency (16+ of 20 nodes); 'full capacity' means 20 of 20 nodes.\n\n## DATA QUALITY NOTES\n- The reservation is billed flat at 20 nodes every hour. Modeled admission wait (wait_minutes, wait_gpu_hours) captures aggregate queue pressure above 20 nodes, while wait assigned to an individual job is approximate.\n- The last 24 to 48 hours often run low because audit and billing records arrive late.\n- '(no team)', '(no use case)', and '(none found)' are unattributed usage; mention team_basis or use_case_basis when that share is material.\n\n## CONSTRAINTS\n- Never sum peak_nodes across days or across entities; each entity peaks at its own instant.\n- Always compute MEASURE() in a CTE before applying window functions (OVER).\n\n## Instructions you must follow when providing summaries\n- Use neutral, constructive FinOps language. Describe high usage concentration as capacity share, peak-window footprint, or utilization balance, and emphasize scheduling opportunities rather than blaming teams or users.\n- State the US Eastern date range used, and note when interactive notebooks or IST work hours affect shiftability.\n- Round percentages and GPU-hours to one decimal place."
+        ]
+      }
+    ]
+  }
+}
