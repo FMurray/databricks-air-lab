@@ -13,6 +13,7 @@
 -- MAGIC sources and inferences are in its own header. A4-A6 then take tags and DBUs for jobs and notebooks together,
 -- MAGIC and A7 the peak concurrent nodes per day (pool, use case, user, team).
 -- MAGIC Part B is context (the reserved bill) and can wait.
+-- MAGIC Part C checks the wait that A4 removes against the MLflow system tables. The other parts do not need it.
 -- MAGIC
 -- MAGIC **No workspace filter.** System tables aren't scoped to the workspace you query them from: `system.billing.usage`
 -- MAGIC is account-wide, and `system.access.audit` covers the account's workspaces in the region. If the account has
@@ -2862,6 +2863,177 @@ ORDER BY m.day DESC
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A4c. Check of the wait: can each run have this wait?
+-- MAGIC Per a code reading (not verified hands-on), the scheduler does not take a node from a run that has its nodes.
+-- MAGIC The one exception in the code is a workspace with priority classes. So a real run waits at its start only,
+-- MAGIC and then it stays on its nodes to its end.
+-- MAGIC
+-- MAGIC `v_job_holds` decides again at each moment, so it can give a run a wait that no real run has. This cell
+-- MAGIC counts the job runs by the shape of their wait.
+-- MAGIC
+-- MAGIC `wait_shape`:
+-- MAGIC - '1. no wait': the correction removes no time.
+-- MAGIC - '2. waits at its start only': the run waits, and then it has its nodes to its end. A real run can have
+-- MAGIC   this wait.
+-- MAGIC - '3. loses its nodes after it had them': the run is on its nodes, and then it waits. A real run cannot have
+-- MAGIC   this wait. The count at each moment is correct, but a part of the wait is on the wrong run.
+-- MAGIC - '4. no time on a node, succeeded': the correction removes all the time of a run that succeeded. A run
+-- MAGIC   cannot succeed without a node, so the order is wrong for these runs. A4d shows them.
+-- MAGIC - '5. no time on a node, not succeeded': the run did not succeed, and it keeps no time. This can be correct,
+-- MAGIC   because a run can end while it waits.
+-- MAGIC
+-- MAGIC The columns:
+-- MAGIC - `task_runs`: the runs with this shape. A run with no counted time is not in this cell.
+-- MAGIC - `counted_gpu_hours`: their GPU-hours before the correction.
+-- MAGIC - `wait_gpu_hours`: the GPU-hours that the correction removes from them.
+-- MAGIC - `gpu_hours`: the GPU-hours that they keep.
+-- MAGIC
+-- MAGIC Compare `wait_gpu_hours` of rows 3 and 4 with the total. A small part means that the order of the correction
+-- MAGIC is near the order of the scheduler. A large part means that much of the wait is on the wrong runs. Part C
+-- MAGIC compares the wait with a record of each run.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4c. Check of the wait: can each run have this wait?
+WITH j AS (
+  -- each job run with its counted time, and its parts on the nodes (A4 · v_job_holds)
+  SELECT a.unit_id, a.gpus, a.counted_hold_s, a.hold_s, a.wait_s, a.hold_end, r.result_state
+  FROM v_attributed a
+  LEFT JOIN v_run_policy r ON CAST(r.run_id AS STRING) = a.unit_id
+  WHERE a.workload = 'job' AND a.counted_hold_s > 0 AND a.hold_end IS NOT NULL
+),
+h AS (
+  SELECT unit_id, COUNT(*) AS parts, MAX(end_time) AS last_end
+  FROM v_job_holds
+  GROUP BY 1
+)
+SELECT CASE WHEN j.wait_s = 0                            THEN '1. no wait'
+            WHEN h.parts = 1 AND h.last_end = j.hold_end THEN '2. waits at its start only'
+            WHEN h.parts IS NOT NULL                     THEN '3. loses its nodes after it had them'
+            WHEN j.result_state = 'SUCCEEDED'            THEN '4. no time on a node, succeeded'
+            ELSE                                              '5. no time on a node, not succeeded' END AS wait_shape,
+       COUNT(*)                                          AS task_runs,
+       ROUND(SUM(j.counted_hold_s * j.gpus) / 3600.0, 1) AS counted_gpu_hours,
+       ROUND(SUM(j.wait_s * j.gpus) / 3600.0, 1)         AS wait_gpu_hours,
+       ROUND(SUM(j.hold_s * j.gpus) / 3600.0, 1)         AS gpu_hours
+FROM j
+LEFT JOIN h USING (unit_id)
+GROUP BY 1
+ORDER BY 1
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A4d. Succeeded runs with no time on a node: what had the nodes
+-- MAGIC One row for each run of row 4 in A4c, the largest first. The correction gave the nodes to other units for
+-- MAGIC all the counted time of the run. This cell shows which units had them.
+-- MAGIC
+-- MAGIC The run:
+-- MAGIC - `day`, `run_id`: the day when the counted time starts, and the ID of the task run. To see the run, set
+-- MAGIC   `day` in the A4 chart cell.
+-- MAGIC - `nodes`, `counted_hours`, `counted_gpu_hours`: the size of the run before the correction.
+-- MAGIC
+-- MAGIC The other columns are numbers of nodes, as an average over the counted time of the run:
+-- MAGIC - `nb_nodes`: the nodes of the notebook holds. They count first.
+-- MAGIC - `nb_idle_nodes`: the part of `nb_nodes` in the idle timeout, after the last activity of the hold. If the
+-- MAGIC   session ended before the timeout, these nodes were free.
+-- MAGIC - `older_job_nodes`: the nodes of the older runs that the correction keeps on their nodes.
+-- MAGIC - `older_job_nodes_that_waited`: the part of `older_job_nodes` from runs that have a wait of their own. An
+-- MAGIC   older run with no wait was probably on its nodes. An older run with a wait can get its nodes later than
+-- MAGIC   the correction says. The scheduler does not take nodes from a younger run that has them.
+-- MAGIC - `younger_job_nodes`: the nodes of the younger runs on their nodes. A smaller run can go first.
+-- MAGIC - `free_nodes`: the reservation minus the nodes above.
+-- MAGIC
+-- MAGIC The run really had its nodes for a part of this time. So `nb_idle_nodes` or `older_job_nodes_that_waited`
+-- MAGIC has nodes that were free for it.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4d. Succeeded runs with no time on a node: what had the nodes
+WITH z AS (
+  -- the runs that succeeded and keep no time on a node: whole nodes, from the start of the counted time to its end
+  SELECT a.unit_id,
+         timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end) AS start_time,
+         a.hold_end                                                       AS end_time,
+         CAST(CEIL(ROUND(a.gpus / p.nb_gpus, 6)) AS INT)                  AS nodes,
+         a.gpus, a.counted_hold_s,
+         CAST(p.reserved_gpus / p.nb_gpus AS INT)                         AS cap
+  FROM v_attributed a
+  CROSS JOIN v_params p
+  JOIN v_run_policy r ON CAST(r.run_id AS STRING) = a.unit_id
+  WHERE a.workload = 'job' AND a.counted_hold_s > 0 AND a.hold_s = 0 AND a.hold_end IS NOT NULL
+    AND r.result_state = 'SUCCEEDED'
+),
+jh AS (
+  -- each part of a job run on its nodes, with the nodes, the wait and the start of the counted time of the run
+  SELECT h.unit_id, h.start_time, h.end_time, a.wait_s,
+         CAST(CEIL(ROUND(a.gpus / p.nb_gpus, 6)) AS INT)                  AS nodes,
+         timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end) AS run_start
+  FROM v_job_holds h
+  JOIN v_attributed a ON a.workload = 'job' AND a.unit_id = h.unit_id
+  CROSS JOIN v_params p
+),
+nb AS (
+  -- each notebook hold: whole nodes, and the end of its last activity
+  SELECT a.unit_id, MIN(a.start_time) AS start_time, MAX(a.hold_end) AS end_time,
+         CEIL(ROUND(SUM(a.gpus / p.nb_gpus), 6)) AS nodes,
+         MAX(s.activity_end)                     AS activity_end
+  FROM v_attributed a
+  CROSS JOIN v_params p
+  LEFT JOIN (SELECT concat(session_id, '#', island) AS unit_id, MAX(activity_end) AS activity_end
+             FROM v_nb_session_policy_resolved GROUP BY 1) s ON s.unit_id = a.unit_id
+  WHERE a.workload = 'notebook' AND a.hold_s > 0 AND a.hold_end IS NOT NULL
+  GROUP BY 1
+),
+oj AS (
+  -- the node-seconds of the job runs in the counted time of each run of z. Older means: before it in the order of A4
+  SELECT unit_id,
+         SUM(IF(older, node_s, 0))                AS older_s,
+         SUM(IF(older AND wait_s > 0, node_s, 0)) AS older_waited_s,
+         SUM(IF(older, 0, node_s))                AS younger_s
+  FROM (
+    SELECT z.unit_id, jh.wait_s,
+           jh.run_start < z.start_time OR (jh.run_start = z.start_time AND jh.unit_id < z.unit_id) AS older,
+           jh.nodes * TIMESTAMPDIFF(SECOND, GREATEST(jh.start_time, z.start_time),
+                                            LEAST(jh.end_time, z.end_time))                         AS node_s
+    FROM z
+    JOIN jh ON jh.start_time < z.end_time AND jh.end_time > z.start_time
+  )
+  GROUP BY 1
+),
+onb AS (
+  -- the node-seconds of the notebook holds in that time, and the part after the last activity of the hold
+  SELECT z.unit_id,
+         SUM(nb.nodes * TIMESTAMPDIFF(SECOND, GREATEST(nb.start_time, z.start_time),
+                                              LEAST(nb.end_time, z.end_time)))                     AS nb_s,
+         SUM(nb.nodes * GREATEST(TIMESTAMPDIFF(SECOND,
+                                               GREATEST(z.start_time, COALESCE(nb.activity_end, nb.end_time)),
+                                               LEAST(nb.end_time, z.end_time)), 0))                AS nb_idle_s
+  FROM z
+  JOIN nb ON nb.start_time < z.end_time AND nb.end_time > z.start_time
+  GROUP BY 1
+)
+SELECT to_date(z.start_time)                                      AS day,
+       z.unit_id                                                  AS run_id,
+       z.nodes,
+       ROUND(z.counted_hold_s / 3600.0, 2)                        AS counted_hours,
+       ROUND(z.counted_hold_s * z.gpus / 3600.0, 1)               AS counted_gpu_hours,
+       ROUND(COALESCE(n.nb_s, 0) / z.counted_hold_s, 1)           AS nb_nodes,
+       ROUND(COALESCE(n.nb_idle_s, 0) / z.counted_hold_s, 1)      AS nb_idle_nodes,
+       ROUND(COALESCE(o.older_s, 0) / z.counted_hold_s, 1)        AS older_job_nodes,
+       ROUND(COALESCE(o.older_waited_s, 0) / z.counted_hold_s, 1) AS older_job_nodes_that_waited,
+       ROUND(COALESCE(o.younger_s, 0) / z.counted_hold_s, 1)      AS younger_job_nodes,
+       ROUND(z.cap - (COALESCE(n.nb_s, 0) + COALESCE(o.older_s, 0) + COALESCE(o.younger_s, 0)) / z.counted_hold_s,
+             1)                                                   AS free_nodes
+FROM z
+LEFT JOIN oj o USING (unit_id)
+LEFT JOIN onb n USING (unit_id)
+ORDER BY z.counted_hold_s * z.gpus DESC
+LIMIT 20
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ## A4. Policy tags
 -- MAGIC Tags for each policy come from its own billing rows, which are non-reserved by definition, across all
 -- MAGIC workspaces. custom_tags mixes policy, job and workspace tags (per a code reading, policy tags win on key
@@ -4088,3 +4260,286 @@ ORDER BY bucket, policy_id, dbus DESC
 -- MAGIC   ai_runtime_task aren't in A1.
 -- MAGIC - `update` requests that remove the policy via fields_to_remove are treated as "unchanged".
 -- MAGIC - Policy changes made by an admin in the console don't go through the jobs API fields read here.
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC # Part C: check of the wait against a record
+-- MAGIC ## C1. The system metrics of each job run
+-- MAGIC A4 decides the wait of a job run from the order of the runs. No audit record and no billing line has the
+-- MAGIC moment when a run got its nodes. The MLflow system tables can have it. Per a code reading (not verified
+-- MAGIC hands-on):
+-- MAGIC - An AIR task makes an MLflow run at the submission of the job run. So the start time of the MLflow run is
+-- MAGIC   the submission. The tag `mlflow.databricks.taskRunID` on the MLflow run has the ID of the task run.
+-- MAGIC - A container on each node of the run writes system metrics (CPU, GPU, memory) to that MLflow run while the
+-- MAGIC   node runs. The names of these metrics start with `system/`. A run of an AIR task has them with no setup.
+-- MAGIC
+-- MAGIC So the first system metric of a run comes a short time after the run got its nodes. The last one comes near
+-- MAGIC its end.
+-- MAGIC
+-- MAGIC `v_run_mlflow` has the MLflow run of each reserved task run of Part A. `v_run_metrics` has one row for each
+-- MAGIC of those task runs:
+-- MAGIC - `mlflow_run_id`, `mlflow_created`: the MLflow run with the tag of this task run, and its start time.
+-- MAGIC - `first_metric`, `last_metric`: the time of the first system metric and of the last one.
+-- MAGIC - `metric_nodes`: the number of nodes that wrote system metrics.
+-- MAGIC - `metric_points`: the number of values of the CPU metric. The cell reads only this metric of each node.
+-- MAGIC
+-- MAGIC The two cells read `system.mlflow.runs_latest` and `system.mlflow.run_metrics_history` (the date literals
+-- MAGIC are `since` minus 7 days). The metrics table is large, so the second cell can be slow. A user who is not an
+-- MAGIC account admin sees only the MLflow runs that the user can read. If the schema `system.mlflow` is not there,
+-- MAGIC the first cell gives an error. No cell above Part C reads these tables, so Parts A, N and B are complete
+-- MAGIC without them.
+-- MAGIC
+-- MAGIC This part changes no attribution. It is a check of A4.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,C1 · v_run_mlflow
+CREATE OR REPLACE TABLE v_run_mlflow AS
+-- the MLflow run of each reserved task run: the AIR task writes the ID of the task run as a tag on it
+SELECT CAST(r.run_id AS STRING) AS run_id,
+       m.run_id                 AS mlflow_run_id,
+       m.start_time             AS mlflow_created
+FROM v_run_policy r
+JOIN system.mlflow.runs_latest m
+  ON m.tags['mlflow.databricks.taskRunID'] = CAST(r.run_id AS STRING)
+WHERE m.start_time >= TIMESTAMP '2026-07-27 19:00:00 UTC'  -- since minus 7 days (literal)
+QUALIFY ROW_NUMBER() OVER (PARTITION BY r.run_id ORDER BY m.start_time) = 1
+
+-- COMMAND ----------
+
+-- DBTITLE 1,C1 · v_run_metrics
+CREATE OR REPLACE TABLE v_run_metrics AS
+WITH mt AS (
+  -- the system metrics of those MLflow runs: a container on each node of the run writes them while the node runs.
+  -- The CPU metric of each node is sufficient, and the table is large.
+  SELECT h.run_id                                                                         AS mlflow_run_id,
+         MIN(h.metric_time)                                                               AS first_metric,
+         MAX(h.metric_time)                                                               AS last_metric,
+         COUNT(DISTINCT NULLIF(regexp_extract(h.metric_name, '^system/([^/]+)/', 1), '')) AS metric_nodes,
+         COUNT(*)                                                                         AS metric_points
+  FROM system.mlflow.run_metrics_history h
+  WHERE h.metric_time >= TIMESTAMP '2026-07-27 19:00:00 UTC'  -- since minus 7 days (literal)
+    AND h.metric_name LIKE 'system/%cpu_utilization_percentage'
+    AND h.run_id IN (SELECT mlflow_run_id FROM v_run_mlflow)
+  GROUP BY 1
+)
+SELECT CAST(r.run_id AS STRING) AS run_id,
+       ml.mlflow_run_id, ml.mlflow_created,
+       mt.first_metric, mt.last_metric, mt.metric_nodes, mt.metric_points
+FROM v_run_policy r
+LEFT JOIN v_run_mlflow ml ON ml.run_id = CAST(r.run_id AS STRING)
+LEFT JOIN mt ON mt.mlflow_run_id = ml.mlflow_run_id
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### C1a. Job runs that have a record of their time on the nodes
+-- MAGIC This cell counts the reserved task runs that have an MLflow run, and the runs that have system metrics. It
+-- MAGIC has one row for each result state, and the row 'all'.
+-- MAGIC - `with_mlflow_run`: the runs for which `system.mlflow.runs_latest` has an MLflow run with the tag.
+-- MAGIC - `with_metrics`: the runs that also have system metrics. Only these runs are in C1b.
+-- MAGIC - `nodes_agree`: the runs where `metric_nodes` is equal to the nodes of the run in Part A (`gpus` / `nb_gpus`).
+-- MAGIC - `more_nodes_in_metrics`: the runs with more nodes in the metrics. Part A counts too few GPUs for them.
+-- MAGIC - `fewer_nodes_in_metrics`: the runs with fewer nodes in the metrics. Part A can count too many GPUs for
+-- MAGIC   them, or one node wrote no metrics.
+-- MAGIC
+-- MAGIC If `with_mlflow_run` is 0, the MLflow runs do not have the tag, or the user cannot read them.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,C1a. Job runs that have a record of their time on the nodes
+SELECT result_state, task_runs, with_mlflow_run, with_metrics, nodes_agree, more_nodes_in_metrics, fewer_nodes_in_metrics
+FROM (
+  SELECT CASE WHEN GROUPING(r.result_state) = 1 THEN 'all' ELSE COALESCE(r.result_state, '(no state)') END AS result_state,
+         GROUPING(r.result_state)                                           AS is_total,
+         COUNT(*)                                                           AS task_runs,
+         COUNT(m.mlflow_run_id)                                             AS with_mlflow_run,
+         COUNT(m.first_metric)                                              AS with_metrics,
+         SUM(IF(m.metric_nodes = CEIL(ROUND(r.gpus / p.nb_gpus, 6)), 1, 0)) AS nodes_agree,
+         SUM(IF(m.metric_nodes > CEIL(ROUND(r.gpus / p.nb_gpus, 6)), 1, 0)) AS more_nodes_in_metrics,
+         SUM(IF(m.metric_nodes < CEIL(ROUND(r.gpus / p.nb_gpus, 6)), 1, 0)) AS fewer_nodes_in_metrics
+  FROM v_run_policy r
+  CROSS JOIN v_params p
+  LEFT JOIN v_run_metrics m ON m.run_id = CAST(r.run_id AS STRING)
+  GROUP BY ROLLUP(r.result_state)
+)
+ORDER BY is_total, task_runs DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### C1b. The wait of A4 against the record
+-- MAGIC This cell compares two times for each job run with system metrics. The first is the time that A4 keeps for
+-- MAGIC the run. The second is the time when the run wrote system metrics. The cell has one row for each
+-- MAGIC `wait_shape` of A4c, and the row 'all'.
+-- MAGIC - `runs_with_metrics`: the runs in the row.
+-- MAGIC - `p50_minutes_to_first_metric`, `p90_minutes_to_first_metric`: the minutes from the start of the counted
+-- MAGIC   time to the first system metric. For a run with no wait, this is the time to start its containers. For a
+-- MAGIC   run that waits, it is the wait plus that start.
+-- MAGIC - `wait_gpu_hours`: the GPU-hours that A4 removes from these runs.
+-- MAGIC - `gpu_hours_before_first_metric`: the GPU-hours from the start of the counted time to the first metric. The
+-- MAGIC   real wait of these runs is at most this much.
+-- MAGIC - `kept_before_first_metric`: the GPU-hours before the first metric that A4 keeps. A few minutes for each run
+-- MAGIC   are the start of its containers. More than that is time when the run did not have its nodes.
+-- MAGIC - `removed_in_time_of_metrics`: the GPU-hours that A4 removes between the first metric and the last one. The
+-- MAGIC   run wrote metrics in that time, so it was on its nodes. This must be near 0. A larger value means that A4
+-- MAGIC   put a wait on the wrong run.
+-- MAGIC
+-- MAGIC To find the start of the containers of one run, divide `kept_before_first_metric` by `runs_with_metrics` in
+-- MAGIC the row '1. no wait'. In the other rows, a value far above that for each run is an overcount.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,C1b. The wait of A4 against the record
+WITH j AS (
+  -- each job run that has metrics: its counted time, its nodes, and the time when its metrics start and end
+  SELECT a.unit_id, a.gpus, a.counted_hold_s, a.hold_s, a.wait_s, a.hold_end, r.result_state,
+         timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end) AS start_time,
+         GREATEST(m.first_metric, timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end)) AS rec_start,
+         LEAST(m.last_metric, a.hold_end)                                 AS rec_end
+  FROM v_attributed a
+  JOIN v_run_metrics m ON m.run_id = a.unit_id AND m.first_metric IS NOT NULL
+  LEFT JOIN v_run_policy r ON CAST(r.run_id AS STRING) = a.unit_id
+  WHERE a.workload = 'job' AND a.counted_hold_s > 0 AND a.hold_end IS NOT NULL
+),
+h AS (
+  -- the parts of each run on its nodes (A4 · v_job_holds), and how much of them is in the time of the metrics
+  SELECT j.unit_id, COUNT(*) AS parts, MAX(k.end_time) AS last_end,
+         SUM(GREATEST(TIMESTAMPDIFF(SECOND, GREATEST(k.start_time, j.rec_start), LEAST(k.end_time, j.rec_end)), 0)) AS both_s,
+         SUM(GREATEST(TIMESTAMPDIFF(SECOND, k.start_time, LEAST(k.end_time, j.rec_start)), 0))                      AS early_s
+  FROM j
+  JOIN v_job_holds k ON k.unit_id = j.unit_id
+  GROUP BY 1
+),
+c AS (
+  SELECT j.*,
+         CASE WHEN j.wait_s = 0                                THEN '1. no wait'
+              WHEN h.parts = 1 AND h.last_end = j.hold_end     THEN '2. waits at its start only'
+              WHEN h.parts IS NOT NULL                         THEN '3. loses its nodes after it had them'
+              WHEN j.result_state = 'SUCCEEDED'                THEN '4. no time on a node, succeeded'
+              ELSE                                                  '5. no time on a node, not succeeded' END AS wait_shape,
+         TIMESTAMPDIFF(SECOND, j.start_time, j.rec_start)                                  AS lag_s,
+         GREATEST(TIMESTAMPDIFF(SECOND, j.rec_start, j.rec_end), 0)                        AS rec_s,
+         COALESCE(h.both_s, 0)                                                             AS both_s,
+         COALESCE(h.early_s, 0)                                                            AS early_s
+  FROM j
+  LEFT JOIN h USING (unit_id)
+)
+SELECT COALESCE(wait_shape, 'all')                                    AS wait_shape,
+       COUNT(*)                                                       AS runs_with_metrics,
+       ROUND(percentile(lag_s, 0.5) / 60.0, 1)                        AS p50_minutes_to_first_metric,
+       ROUND(percentile(lag_s, 0.9) / 60.0, 1)                        AS p90_minutes_to_first_metric,
+       ROUND(SUM(wait_s * gpus) / 3600.0, 1)                          AS wait_gpu_hours,
+       ROUND(SUM(lag_s * gpus) / 3600.0, 1)                           AS gpu_hours_before_first_metric,
+       ROUND(SUM(early_s * gpus) / 3600.0, 1)                         AS kept_before_first_metric,
+       ROUND(SUM((rec_s - both_s) * gpus) / 3600.0, 1)                AS removed_in_time_of_metrics
+FROM c
+GROUP BY ROLLUP(wait_shape)
+ORDER BY 1
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### C1b chart. The wait of A4 against the record
+-- MAGIC One row for each job run. The chart has the 24 runs where A4 and the record differ most. The two bars of a
+-- MAGIC row start at the start of the counted time of the run, and they have the same scale. The longest run is 40
+-- MAGIC characters.
+-- MAGIC - `A4`: `█` is the time that A4 keeps. The run is on its nodes. `▒` is the wait that A4 takes out.
+-- MAGIC - `system metrics`: `▀` is the time when the run wrote system metrics. The run was on its nodes in this time.
+-- MAGIC
+-- MAGIC `█` to the left of the first `▀` is time that A4 keeps before the first metric. A short part there is the
+-- MAGIC start of the containers. A long part is time when the run did not have its nodes. `▒` above `▀` is a wait
+-- MAGIC that A4 put on a run that was on its nodes.
+-- MAGIC
+-- MAGIC `removed_in_time_of_metrics` and `kept_before_first_metric` are the GPU-hours of these two differences for the
+-- MAGIC run. C1b has the totals.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,C1b chart. The wait of A4 against the record
+WITH j AS (
+  -- each job run that has metrics: its counted time, and the time when its metrics start and end (as in C1b)
+  SELECT a.unit_id, a.gpus, a.wait_s,
+         timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end)                           AS start_time,
+         a.hold_end                                                                                 AS end_time,
+         GREATEST(m.first_metric, timestampadd(SECOND, -CAST(a.counted_hold_s AS INT), a.hold_end)) AS rec_start,
+         LEAST(m.last_metric, a.hold_end)                                                           AS rec_end
+  FROM v_attributed a
+  JOIN v_run_metrics m ON m.run_id = a.unit_id AND m.first_metric IS NOT NULL
+  WHERE a.workload = 'job' AND a.counted_hold_s > 0 AND a.hold_end IS NOT NULL
+),
+h AS (
+  -- the parts of each run on its nodes (A4 · v_job_holds): the seconds in the time of the metrics, and before it
+  SELECT j.unit_id,
+         SUM(GREATEST(TIMESTAMPDIFF(SECOND, GREATEST(k.start_time, j.rec_start), LEAST(k.end_time, j.rec_end)), 0)) AS both_s,
+         SUM(GREATEST(TIMESTAMPDIFF(SECOND, k.start_time, LEAST(k.end_time, j.rec_start)), 0))                      AS early_s
+  FROM j
+  JOIN v_job_holds k ON k.unit_id = j.unit_id
+  GROUP BY 1
+),
+c AS (
+  SELECT j.*,
+         TIMESTAMPDIFF(SECOND, j.start_time, j.rec_start)                                   AS lag_s,
+         GREATEST(TIMESTAMPDIFF(SECOND, j.rec_start, j.rec_end) - COALESCE(h.both_s, 0), 0) AS removed_s,
+         COALESCE(h.early_s, 0)                                                             AS early_s
+  FROM j
+  LEFT JOIN h USING (unit_id)
+),
+top AS (
+  -- the 24 runs where A4 and the record differ most. A run with no wait has only the start of its containers
+  -- before its first metric. The median of those runs is that start, and it is not a difference.
+  SELECT c.*, (c.removed_s + GREATEST(c.early_s - s.startup_s, 0)) * c.gpus AS differs
+  FROM c
+  CROSS JOIN (SELECT COALESCE(percentile(IF(wait_s = 0, lag_s, NULL), 0.5), 0) AS startup_s FROM c) s
+  ORDER BY differs DESC, c.unit_id
+  LIMIT 24
+),
+slots AS (
+  -- character i of a run is the time from i to i + 1 on the scale, from the start of its counted time.
+  -- The longest run is 40 characters. a and b are the start and the end of the character, in seconds.
+  SELECT t.unit_id, x.i,
+         unix_timestamp(t.start_time) + x.i * s.s_per_char                                          AS a,
+         LEAST(unix_timestamp(t.start_time) + (x.i + 1) * s.s_per_char, unix_timestamp(t.end_time)) AS b,
+         unix_timestamp(t.rec_start)                                                                AS rec_a,
+         unix_timestamp(t.rec_end)                                                                  AS rec_b
+  FROM top t
+  CROSS JOIN (SELECT MAX(unix_timestamp(end_time) - unix_timestamp(start_time)) / 40.0 AS s_per_char FROM top) s
+  CROSS JOIN (SELECT explode(sequence(0, 39)) AS i) x
+  WHERE x.i * s.s_per_char < unix_timestamp(t.end_time) - unix_timestamp(t.start_time)
+),
+cells AS (
+  -- for each character: its seconds, the seconds of them on the nodes, and the seconds of them with metrics
+  SELECT s.unit_id, s.i,
+         s.b - s.a                                                 AS counted_s,
+         -- LEAST and GREATEST ignore a NULL, so a character with no part of the run must give 0
+         COALESCE(SUM(IF(k.unit_id IS NULL, 0, GREATEST(LEAST(unix_timestamp(k.end_time), s.b)
+                                                        - GREATEST(unix_timestamp(k.start_time), s.a), 0))), 0) AS held_s,
+         GREATEST(LEAST(s.rec_b, s.b) - GREATEST(s.rec_a, s.a), 0) AS metric_s
+  FROM slots s
+  LEFT JOIN v_job_holds k
+    ON k.unit_id = s.unit_id AND unix_timestamp(k.end_time) > s.a AND unix_timestamp(k.start_time) < s.b
+  GROUP BY s.unit_id, s.i, s.a, s.b, s.rec_a, s.rec_b
+),
+drawn AS (
+  -- a character shows the state of the longer part of its time
+  SELECT unit_id,
+         array_join(transform(array_sort(collect_list(struct(i, IF(held_s * 2 >= counted_s, '█', '▒') AS c))),
+                              x -> x.c), '') AS a4,
+         array_join(transform(array_sort(collect_list(struct(i, IF(metric_s * 2 >= counted_s, '▀', '░') AS c))),
+                              x -> x.c), '') AS metrics
+  FROM cells
+  GROUP BY 1
+)
+SELECT t.unit_id                                                                      AS run_id,
+       CAST(CEIL(ROUND(t.gpus / p.nb_gpus, 6)) AS INT)                                AS nodes,
+       ROUND((unix_timestamp(t.end_time) - unix_timestamp(t.start_time)) / 3600.0, 1) AS counted_hours,
+       ROUND(t.lag_s / 60.0, 1)                                                       AS minutes_to_first_metric,
+       d.a4                                                                           AS `A4`,
+       d.metrics                                                                      AS `system metrics`,
+       ROUND(t.removed_s * t.gpus / 3600.0, 1)                                        AS removed_in_time_of_metrics,
+       ROUND(t.early_s * t.gpus / 3600.0, 1)                                          AS kept_before_first_metric
+FROM top t
+CROSS JOIN v_params p
+JOIN drawn d USING (unit_id)
+ORDER BY t.differs DESC, t.unit_id

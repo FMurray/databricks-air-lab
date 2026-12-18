@@ -46,7 +46,8 @@ boxes on the dashboard.
 Open a notebook, attach a SQL warehouse or serverless compute, and Run all. The chart cells of
 `reserved_gpu_attribution` are SQL, so they run on a SQL warehouse too. Four of its description cells show an example
 figure from `figures/`. The attribution notebooks need SELECT on `system.access.audit`, `system.billing.usage` and
-`system.lakeflow.*`. The dashboard needs SELECT on the notebook's scratch schema.
+`system.lakeflow.*`. Part C of `reserved_gpu_attribution` also reads `system.mlflow.*`. It is the last part, and the
+other parts do not need it. The dashboard needs SELECT on the notebook's scratch schema.
 
 ## Same config as `databricks bundle`
 
