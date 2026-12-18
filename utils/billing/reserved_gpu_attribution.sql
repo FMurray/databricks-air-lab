@@ -45,10 +45,15 @@
 -- MAGIC prune files. Keep them in sync with `v_params`. Each stage is a table, so each system-table read happens once per
 -- MAGIC run, not once per reference.
 -- MAGIC
--- MAGIC **Resuming.** To resume, run `A0 · scratch schema`, then continue from any cell whose input tables exist (`A0a`
--- MAGIC lists them). Tables don't refresh: after changing `v_params` or any stage, rerun every cell below it. Run in a
--- MAGIC fresh session: a session that ran the old temp-view version still has temp views with the same names, and they
--- MAGIC take precedence over the tables.
+-- MAGIC **Charts.** A cell with 'chart' in its title draws the table above it, or shows how the stage above it works.
+-- MAGIC The cell before a chart says how to read it. The chart cells are Python, so run the notebook on serverless
+-- MAGIC compute or on a cluster. A SQL warehouse runs only the SQL cells, and it gives an error at each chart cell.
+-- MAGIC `A0b · chart setup` has the code of the charts. A chart cell changes no table.
+-- MAGIC
+-- MAGIC **Resuming.** To resume, run `A0 · scratch schema` and `A0b · chart setup`, then continue from any cell whose
+-- MAGIC input tables exist (`A0a` lists them). Tables don't refresh: after changing `v_params` or any stage, rerun every
+-- MAGIC cell below it. Run in a fresh session: a session that ran the old temp-view version still has temp views with the
+-- MAGIC same names, and they take precedence over the tables.
 
 -- COMMAND ----------
 
@@ -90,6 +95,924 @@ SELECT
   'idle_timeout'                      AS nb_hold_basis,        -- notebooks: 'idle_timeout' | 'activity' (N1)
   60                                  AS nb_idle_timeout_min,  -- notebooks: AIR session idle timeout, minutes
   8                                   AS nb_gpus               -- notebooks: GPUs per session (one node)
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A0b. Chart setup
+-- MAGIC The chart cells are Python. They read the `v_*` tables and draw with matplotlib. This cell has the code of
+-- MAGIC all the charts. You do not have to read it. Run it one time in a session, before the first chart cell.
+-- MAGIC
+-- MAGIC Each chart cell comes after the table that it shows, and it is one line. A chart cell changes no table. If
+-- MAGIC a chart has an error, the cell prints the error and the run goes on.
+-- MAGIC
+-- MAGIC The charts, in the order of the notebook:
+-- MAGIC - `A2b chart`: the clocks of a job run, and the three hold measures.
+-- MAGIC - `N1 chart`: how N1 makes notebook holds from audit events.
+-- MAGIC - `N2a chart`: the notebook GPU-hours on the reservation, and the part that is idle timeout.
+-- MAGIC - `N2d chart`: one session under six settings of the longest gap.
+-- MAGIC - `N3a chart` and `N4b chart`: where the policy of a notebook hold comes from.
+-- MAGIC - `A4 chart` and `A4b chart`: the wait that A4 takes out of the job runs.
+-- MAGIC - `A5a chart`, `A6 chart` and `A7f chart`: GPU-hours per month by policy, by team and by use case.
+-- MAGIC - `A7 chart`: the units of one day, and the peak of that day.
+-- MAGIC - `A7b chart` to `A7e chart`: peak nodes per day for the pool, the use cases, the users and the teams.
+-- MAGIC - `B1b chart`: the reserved bill, and the GPU-hours that jobs and notebooks held.
+-- MAGIC
+-- MAGIC The colors have one meaning in the charts of jobs and notebooks:
+-- MAGIC - Blue: a job run on its nodes.
+-- MAGIC - Orange: a notebook hold. Light orange is the idle timeout at the end of a hold.
+-- MAGIC - Gray: time or hours that do not count. Examples: a run that waits, hours with no policy, capacity that
+-- MAGIC   no unit held.
+-- MAGIC - A black line: the reservation.
+-- MAGIC
+-- MAGIC A chart by team, by use case or by policy has its own colors. The legend of the chart names them.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A0b · chart setup
+-- MAGIC %python
+-- MAGIC import datetime, decimal, functools, traceback
+-- MAGIC import numpy as np
+-- MAGIC import pandas as pd
+-- MAGIC import matplotlib.pyplot as plt
+-- MAGIC import matplotlib.dates as mdates
+-- MAGIC from matplotlib.colors import LinearSegmentedColormap
+-- MAGIC from matplotlib.lines import Line2D
+-- MAGIC from matplotlib.patches import Patch
+-- MAGIC from matplotlib.ticker import FuncFormatter, MaxNLocator
+-- MAGIC
+-- MAGIC SURFACE, INK, INK2, MUTED, GRID = '#fcfcfb', '#0b0b0b', '#52514e', '#898781', '#e1e0d9'
+-- MAGIC JOB, NB = '#2a78d6', '#eb6834'          # a job run on its nodes, a notebook hold
+-- MAGIC GRAY = '#c3c2b7'                        # does not count: a wait, hours with no policy, capacity that no unit held
+-- MAGIC OVER = '#d03b3b'                        # a count above the reservation
+-- MAGIC SERIES = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300']   # teams, use cases, policies: largest first
+-- MAGIC OTHER = '#898781'                       # all the smaller teams, use cases or policies together
+-- MAGIC BLUES = LinearSegmentedColormap.from_list('blues', ['#cde2fb', '#9ec5f4', '#6da7ec', '#3987e5', '#256abf', '#184f95', '#0d366b'])
+-- MAGIC STYLE = {'figure.facecolor': SURFACE, 'axes.facecolor': SURFACE, 'savefig.facecolor': SURFACE, 'font.size': 9,
+-- MAGIC          'text.color': INK, 'axes.edgecolor': GRAY, 'axes.linewidth': 0.8, 'axes.spines.top': False,
+-- MAGIC          'axes.spines.right': False, 'axes.grid': True, 'axes.axisbelow': True, 'grid.color': GRID,
+-- MAGIC          'grid.linewidth': 0.8, 'axes.labelcolor': INK2, 'axes.labelsize': 9, 'axes.titlesize': 9,
+-- MAGIC          'axes.titleweight': 'normal', 'axes.titlecolor': INK2, 'xtick.color': GRAY, 'ytick.color': GRAY,
+-- MAGIC          'xtick.labelcolor': INK2, 'ytick.labelcolor': INK2, 'xtick.labelsize': 8.5, 'ytick.labelsize': 8.5,
+-- MAGIC          'legend.frameon': False, 'legend.fontsize': 8.5, 'figure.dpi': 110}
+-- MAGIC
+-- MAGIC
+-- MAGIC # ---- the parts that all charts share ----------------------------------------------------------------------------
+-- MAGIC
+-- MAGIC class NoChart(Exception):
+-- MAGIC     """The tables have nothing for this chart."""
+-- MAGIC
+-- MAGIC
+-- MAGIC def chart(draw):
+-- MAGIC     """Makes a chart safe to run. An error does not stop the notebook: the cell prints it, and the run goes on."""
+-- MAGIC     @functools.wraps(draw)
+-- MAGIC     def run(*args, **kwargs):
+-- MAGIC         try:
+-- MAGIC             with plt.rc_context({k: v for k, v in STYLE.items() if k in plt.rcParams}):
+-- MAGIC                 draw(*args, **kwargs)
+-- MAGIC                 plt.show()
+-- MAGIC         except NoChart as e:
+-- MAGIC             print(f'No chart: {e}.')
+-- MAGIC         except Exception:
+-- MAGIC             traceback.print_exc()
+-- MAGIC             print('This chart did not draw. The tables are not affected. Go on with the next cell.')
+-- MAGIC         finally:
+-- MAGIC             plt.close('all')
+-- MAGIC     return run
+-- MAGIC
+-- MAGIC
+-- MAGIC def q(sql):
+-- MAGIC     """Runs a query. Returns a pandas table with plain numbers and plain timestamps."""
+-- MAGIC     df = spark.sql(sql).toPandas()
+-- MAGIC     for c in df.columns:
+-- MAGIC         s = df[c]
+-- MAGIC         if getattr(s.dtype, 'tz', None) is not None:
+-- MAGIC             df[c] = s.dt.tz_localize(None)
+-- MAGIC         elif s.dtype == object and s.notna().any():
+-- MAGIC             v = s.dropna().iloc[0]
+-- MAGIC             if isinstance(v, decimal.Decimal):
+-- MAGIC                 df[c] = s.astype(float)
+-- MAGIC             elif isinstance(v, datetime.date):
+-- MAGIC                 df[c] = pd.to_datetime(s)
+-- MAGIC     return df
+-- MAGIC
+-- MAGIC
+-- MAGIC def need(df, what):
+-- MAGIC     """Stops the chart, with a message, if a table has no rows."""
+-- MAGIC     if len(df) == 0:
+-- MAGIC         raise NoChart(what)
+-- MAGIC     return df
+-- MAGIC
+-- MAGIC
+-- MAGIC def params():
+-- MAGIC     """The row of v_params, with the reservation in nodes."""
+-- MAGIC     return need(q("SELECT *, CAST(reserved_gpus / nb_gpus AS INT) AS reserved_nodes FROM v_params"), 'v_params is empty').iloc[0]
+-- MAGIC
+-- MAGIC
+-- MAGIC def num(t):
+-- MAGIC     """A time, or a column of times, as the number that a plot uses for it."""
+-- MAGIC     return mdates.date2num(t.to_numpy() if hasattr(t, 'to_numpy') else t)
+-- MAGIC
+-- MAGIC
+-- MAGIC def hours(td):
+-- MAGIC     """A length of time, or a column of them, in hours."""
+-- MAGIC     return td / np.timedelta64(1, 'h')
+-- MAGIC
+-- MAGIC
+-- MAGIC def dur(td):
+-- MAGIC     """A length of time in words: '2 h 40 min'."""
+-- MAGIC     m = int(round(td / np.timedelta64(1, 'm')))
+-- MAGIC     return f'{m // 60} h {m % 60:02d} min' if m >= 60 else f'{m} min'
+-- MAGIC
+-- MAGIC
+-- MAGIC def short(v):
+-- MAGIC     """A number in a short form: 950, 12.9K, 1.25M."""
+-- MAGIC     v = float(v)
+-- MAGIC     if abs(v) >= 1e6:
+-- MAGIC         return f'{v / 1e6:.3g}M'
+-- MAGIC     if abs(v) >= 1e4:
+-- MAGIC         return f'{v / 1e3:.3g}K'
+-- MAGIC     return f'{v:,.0f}'
+-- MAGIC
+-- MAGIC
+-- MAGIC def panel(title, how, legend=(), rows=1, cols=1, size=(11, 3), heights=None, widths=None, sharex=False):
+-- MAGIC     """Makes a figure: the title, a line or two on how to read the chart, the legend, then the plots."""
+-- MAGIC     legend = list(legend)
+-- MAGIC     longest = max((len(h.get_label()) for h in legend), default=1)
+-- MAGIC     legend_cols = max(1, min(len(legend), int(size[0] * 13.5 / (longest + 5))))     # the columns that the labels have room for
+-- MAGIC     text = 0.4 + 0.19 * (how.count('\n') + 1)                                        # inches: the title and the lines below it
+-- MAGIC     head = text + 0.22 * -(-len(legend) // legend_cols) + 0.08
+-- MAGIC     heights = list(heights or [size[1] / rows] * rows)
+-- MAGIC     fig = plt.figure(figsize=(size[0], head + sum(heights)), constrained_layout=True)
+-- MAGIC     top, body = fig.subfigures(2, 1, height_ratios=[head, sum(heights)])
+-- MAGIC     top.text(0.008, 1 - 0.06 / head, title, va='top', fontsize=11.5, fontweight='bold', color=INK)
+-- MAGIC     top.text(0.008, 1 - 0.38 / head, how, va='top', fontsize=9, color=INK2, linespacing=1.4)
+-- MAGIC     if legend:
+-- MAGIC         top.legend(handles=legend, loc='upper left', bbox_to_anchor=(0.008, 1 - text / head), ncol=legend_cols,
+-- MAGIC                    borderaxespad=0, handlelength=1.5, handletextpad=0.5, columnspacing=1.8, labelcolor=INK2)
+-- MAGIC     gs = body.add_gridspec(rows, cols, height_ratios=heights, width_ratios=widths)
+-- MAGIC     axs = np.empty((rows, cols), dtype=object)
+-- MAGIC     for r in range(rows):
+-- MAGIC         for c in range(cols):
+-- MAGIC             axs[r, c] = body.add_subplot(gs[r, c], sharex=axs[0, c] if sharex and r else None)
+-- MAGIC     return fig, (axs[0, 0] if rows * cols == 1 else axs.ravel() if 1 in (rows, cols) else axs)
+-- MAGIC
+-- MAGIC
+-- MAGIC def time_axis(ax, t0, t1):
+-- MAGIC     """Sets the time range of a plot, and writes the dates in a short form."""
+-- MAGIC     ax.set_xlim(num(t0), num(t1))
+-- MAGIC     loc = mdates.AutoDateLocator(minticks=4, maxticks=10)
+-- MAGIC     ax.xaxis.set_major_locator(loc)
+-- MAGIC     ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+-- MAGIC     ax.xaxis.get_offset_text().set_color(INK2)
+-- MAGIC
+-- MAGIC
+-- MAGIC def hbars(ax, y, t0, t1, color, height=0.64, alpha=1.0):
+-- MAGIC     """Draws bars from the times t0 to the times t1, on the rows y."""
+-- MAGIC     a = num(t0)
+-- MAGIC     ax.barh(y, num(t1) - a, left=a, height=height, color=color, alpha=alpha, edgecolor=SURFACE, linewidth=0.6, zorder=2)
+-- MAGIC
+-- MAGIC
+-- MAGIC def cap_line(ax, cap, label=True):
+-- MAGIC     """Draws the reservation as a line, with its label at the right of the plot."""
+-- MAGIC     ax.axhline(cap, color=INK, linewidth=1, zorder=4)
+-- MAGIC     ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+-- MAGIC     if label:
+-- MAGIC         ax.annotate(f'reservation:\n{cap} nodes', xy=(1, cap), xycoords=('axes fraction', 'data'), xytext=(5, 0),
+-- MAGIC                     textcoords='offset points', va='center', fontsize=8.5, color=INK, annotation_clip=False)
+-- MAGIC
+-- MAGIC
+-- MAGIC def rows_chart(ax, labels, parts, notes=None, unit='GPU-hours'):
+-- MAGIC     """Draws one horizontal bar for each label. parts has the segments of the bars: (values, color, alpha)."""
+-- MAGIC     y, left = np.arange(len(labels)), np.zeros(len(labels))
+-- MAGIC     for v, color, alpha in parts:
+-- MAGIC         v = np.asarray(v, dtype=float)
+-- MAGIC         ax.barh(y, v, left=left, height=0.5, color=color, alpha=alpha, edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC         left = left + v
+-- MAGIC     for i in range(len(labels)):
+-- MAGIC         ax.annotate(short(left[i]) if notes is None else notes[i], (left[i], y[i]), xytext=(4, 0),
+-- MAGIC                     textcoords='offset points', va='center', fontsize=8.5, color=INK2)
+-- MAGIC     ax.set_yticks(y)
+-- MAGIC     ax.set_yticklabels(labels)
+-- MAGIC     ax.set_ylim(len(labels) - 0.5, -0.5)
+-- MAGIC     ax.grid(False, axis='y')
+-- MAGIC     ax.set_xlim(0, max(left.max(), 1e-9) * 1.25)
+-- MAGIC     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: short(v)))
+-- MAGIC     ax.set_xlabel(unit)
+-- MAGIC
+-- MAGIC
+-- MAGIC def key_colors(total, none):
+-- MAGIC     """Gives a color to each key of a table of totals: the six largest keys, then all the rest as one, then `none`.
+-- MAGIC
+-- MAGIC     Returns the six keys, the order of the colors, the colors, and the name of the group of the rest."""
+-- MAGIC     total = total.sort_values(ascending=False)
+-- MAGIC     top = [k for k in total.index if k != none][:len(SERIES)]
+-- MAGIC     rest = f'{len(total) - len(top) - (none in total.index)} smaller ones'
+-- MAGIC     order = top + ([rest] if not rest.startswith('0 ') else []) + ([none] if none in total.index else [])
+-- MAGIC     return top, order, {**dict(zip(top, SERIES)), rest: OTHER, none: GRAY}, rest
+-- MAGIC
+-- MAGIC
+-- MAGIC # ---- counts of nodes over time ------------------------------------------------------------------------------------
+-- MAGIC
+-- MAGIC def node_steps(iv, by='workload', columns=None):
+-- MAGIC     """Counts nodes over time. Each row of iv holds `nodes` from start_time to end_time.
+-- MAGIC
+-- MAGIC     Returns one row for each moment when the count changes, and one column for each value of `by`.
+-- MAGIC     A count stays the same until the next row."""
+-- MAGIC     ev = pd.concat([pd.DataFrame({'t': iv.start_time.to_numpy(), 'k': iv[by].to_numpy(), 'd': iv.nodes.to_numpy()}),
+-- MAGIC                     pd.DataFrame({'t': iv.end_time.to_numpy(), 'k': iv[by].to_numpy(), 'd': -iv.nodes.to_numpy()})])
+-- MAGIC     s = ev.groupby(['t', 'k'])['d'].sum().unstack(fill_value=0).sort_index().cumsum()
+-- MAGIC     return s if columns is None else s.reindex(columns=columns, fill_value=0)
+-- MAGIC
+-- MAGIC
+-- MAGIC def window(steps, t0, t1):
+-- MAGIC     """The part of a count between two times. The first row has the count at t0."""
+-- MAGIC     s = steps.reindex(steps.index.union(pd.DatetimeIndex([t0, t1]))).ffill().fillna(0)
+-- MAGIC     return s[(s.index >= t0) & (s.index <= t1)]
+-- MAGIC
+-- MAGIC
+-- MAGIC def daily_max(count, days):
+-- MAGIC     """The largest value of a count in each day. A day starts with the count that it had at midnight."""
+-- MAGIC     count = count.reindex(count.index.union(days)).ffill().fillna(0)
+-- MAGIC     return count.groupby(count.index.floor('D')).max().reindex(days, fill_value=0)
+-- MAGIC
+-- MAGIC
+-- MAGIC def stack_steps(ax, s, colors):
+-- MAGIC     """Draws a count over time as stacked bands, one band for each column of s. Returns the total."""
+-- MAGIC     x, base = num(s.index), np.zeros(len(s))
+-- MAGIC     for k in s.columns:
+-- MAGIC         top = base + s[k].to_numpy(dtype=float)
+-- MAGIC         ax.fill_between(x, base, top, step='post', color=colors[k], alpha=0.45, linewidth=0)
+-- MAGIC         ax.step(x, top, where='post', color=colors[k], linewidth=1.3)
+-- MAGIC         base = top
+-- MAGIC     return base
+-- MAGIC
+-- MAGIC
+-- MAGIC def lanes(iv):
+-- MAGIC     """Puts each unit on one lane for each of its nodes. A lane is free again when its unit ends.
+-- MAGIC
+-- MAGIC     Returns one row for each unit and lane. The number of lanes is the largest count of nodes at one moment."""
+-- MAGIC     free, out = [], []
+-- MAGIC     for r in iv.sort_values(['start_time', 'end_time']).itertuples(index=False):
+-- MAGIC         n = int(r.nodes)
+-- MAGIC         for i in range(len(free)):
+-- MAGIC             if n and free[i] <= r.start_time:
+-- MAGIC                 free[i] = r.end_time
+-- MAGIC                 out.append(r._replace(nodes=i))
+-- MAGIC                 n -= 1
+-- MAGIC         for _ in range(n):
+-- MAGIC             free.append(r.end_time)
+-- MAGIC             out.append(r._replace(nodes=len(free) - 1))
+-- MAGIC     return pd.DataFrame(out).rename(columns={'nodes': 'lane'})
+-- MAGIC
+-- MAGIC
+-- MAGIC def units_before():
+-- MAGIC     """The units before the correction of A4, as the first step of v_job_holds reads them.
+-- MAGIC
+-- MAGIC     One row for each job run or notebook hold: whole nodes, from the start of its counted time to its end."""
+-- MAGIC     return q("""
+-- MAGIC         SELECT a.workload, a.unit_id, MIN(timestampadd(SECOND, -CAST(a.hold_s AS INT), a.hold_end)) AS start_time,
+-- MAGIC                MAX(a.hold_end) AS end_time, CAST(CEIL(ROUND(SUM(a.gpus / p.nb_gpus), 6)) AS INT) AS nodes
+-- MAGIC         FROM v_attributed_raw a CROSS JOIN v_params p
+-- MAGIC         WHERE a.hold_s > 0 AND a.hold_end IS NOT NULL GROUP BY 1, 2""")
+-- MAGIC
+-- MAGIC
+-- MAGIC def units_after(before):
+-- MAGIC     """The units after the correction of A4: the notebook holds, and each part of a job run on its nodes (v_job_holds)."""
+-- MAGIC     kept = q("SELECT unit_id, start_time, end_time FROM v_job_holds")
+-- MAGIC     notebooks = before[before.workload == 'notebook']
+-- MAGIC     if len(kept) == 0:
+-- MAGIC         return notebooks
+-- MAGIC     kept = kept.merge(before.loc[before.workload == 'job', ['unit_id', 'nodes']], on='unit_id').assign(workload='job')
+-- MAGIC     return pd.concat([notebooks, kept], ignore_index=True)
+-- MAGIC
+-- MAGIC
+-- MAGIC # ---- the charts, in the order of the notebook -------------------------------------------------------------------
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def hold_measures_chart():
+-- MAGIC     """A2b. The clocks of the 12 largest runs, and the GPU-hours of all runs under each hold measure."""
+-- MAGIC     p = params()
+-- MAGIC     r = need(q("""
+-- MAGIC         SELECT run_id, gpus, span_s / 3600.0 AS span, COALESCE(setup_s, 0) / 3600.0 AS setup,
+-- MAGIC                execution_s / 3600.0 AS execution, COALESCE(cleanup_s, 0) / 3600.0 AS cleanup
+-- MAGIC         FROM v_reserved_runs
+-- MAGIC         WHERE spec_match = 'reserved accelerator' AND execution_s IS NOT NULL
+-- MAGIC         ORDER BY span_s * gpus DESC LIMIT 12"""), 'no reserved run has its durations')
+-- MAGIC     t = q("""
+-- MAGIC         SELECT COALESCE(result_state, '(no state)') AS state, COUNT(*) AS runs,
+-- MAGIC                COALESCE(SUM(execution_s * gpus), 0) / 3600.0 AS execution,
+-- MAGIC                SUM((COALESCE(setup_s, 0) + COALESCE(execution_s, 0) + COALESCE(cleanup_s, 0)) * gpus) / 3600.0 AS all_three,
+-- MAGIC                SUM(span_s * gpus) / 3600.0 AS span
+-- MAGIC         FROM v_reserved_runs WHERE spec_match = 'reserved accelerator' GROUP BY 1 ORDER BY span DESC""")
+-- MAGIC     SETUP, CLEANUP, ALL3 = '#1baf7a', '#eda100', '#184f95'
+-- MAGIC     fig, (ax, bx) = panel(
+-- MAGIC         'A2b. What each hold measure of a job run counts',
+-- MAGIC         f"hold_basis = '{p.hold_basis}'. The span goes from the first timeline period of a run to its last period.",
+-- MAGIC         [Patch(color=SETUP, label='setup'), Patch(color=JOB, label='execution'), Patch(color=CLEANUP, label='cleanup'),
+-- MAGIC          Patch(color=ALL3, label='setup + execution + cleanup'), Patch(color=GRAY, label='span')],
+-- MAGIC         cols=2, widths=[3, 2], size=(11, 0.6 + 0.27 * len(r)))
+-- MAGIC     y = np.arange(len(r))
+-- MAGIC     bar = dict(height=0.5, edgecolor=SURFACE, linewidth=0.6, zorder=2)
+-- MAGIC     ax.barh(y, r.span, color=GRAY, **bar)
+-- MAGIC     ax.barh(y, r.setup, color=SETUP, **bar)
+-- MAGIC     ax.barh(y, r.execution, left=(r.span - r.cleanup - r.execution).clip(lower=0), color=JOB, **bar)
+-- MAGIC     ax.barh(y, r.cleanup, left=r.span - r.cleanup, color=CLEANUP, **bar)
+-- MAGIC     for i, v in enumerate(r.span):
+-- MAGIC         ax.annotate(f'{v:,.1f} h', (v, i), xytext=(4, 0), textcoords='offset points', va='center', fontsize=8, color=INK2)
+-- MAGIC     ax.set_title(f'The {len(r)} runs with the most GPU-hours: the clocks of each run', loc='left')
+-- MAGIC     ax.set_yticks(y)
+-- MAGIC     ax.set_yticklabels([f'run {i} · {g} GPUs' for i, g in zip(r.run_id, r.gpus)], fontsize=8)
+-- MAGIC     ax.set_ylim(len(r) - 0.5, -0.5)
+-- MAGIC     ax.set_xlim(0, max(r.span.max(), 1e-9) * 1.1)
+-- MAGIC     ax.set_xlabel('hours from the first timeline period of the run')
+-- MAGIC     ax.grid(False, axis='y')
+-- MAGIC     yy = np.arange(len(t))
+-- MAGIC     for j, (col, color) in enumerate((('execution', JOB), ('all_three', ALL3), ('span', GRAY))):
+-- MAGIC         bx.barh(yy + 0.26 * (j - 1), t[col], height=0.22, color=color, linewidth=0, zorder=2)
+-- MAGIC         for i, v in enumerate(t[col]):
+-- MAGIC             bx.annotate(short(v), (v, yy[i] + 0.26 * (j - 1)), xytext=(3, 0), textcoords='offset points', va='center',
+-- MAGIC                         fontsize=8, color=INK2)
+-- MAGIC     bx.set_title('All runs: GPU-hours under each measure', loc='left')
+-- MAGIC     bx.set_yticks(yy)
+-- MAGIC     bx.set_yticklabels([f'{s}\n{n:,} runs' for s, n in zip(t.state, t.runs)])
+-- MAGIC     bx.set_ylim(max(len(t), 5) - 0.5, -0.5)
+-- MAGIC     bx.set_xlim(0, max(t.span.max(), 1e-9) * 1.2)
+-- MAGIC     bx.xaxis.set_major_formatter(FuncFormatter(lambda v, _: short(v)))
+-- MAGIC     bx.set_xlabel('GPU-hours')
+-- MAGIC     bx.grid(False, axis='y')
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def holds_chart(sessions=()):
+-- MAGIC     """N1. The audit events of up to four sessions, and the holds that N1 makes from them."""
+-- MAGIC     p = params()
+-- MAGIC     idle = int(p.nb_idle_timeout_min)
+-- MAGIC     # one row for each hold: its events, its end, and the shares of the notebooks and users in it
+-- MAGIC     h = need(q("""
+-- MAGIC         SELECT session_id, island, MIN(hold_start) AS hold_start, MAX(last_activity) AS last_activity,
+-- MAGIC                MAX(hold_end) AS hold_end, MAX(ended_by_attach_at) AS moved_at, MAX(contributors) AS contributors,
+-- MAGIC                MAX(hold_commands) AS commands,
+-- MAGIC                concat_ws(' / ', transform(sort_array(collect_list(share), false),
+-- MAGIC                                           x -> concat(CAST(ROUND(100 * x) AS INT), '%'))) AS shares
+-- MAGIC         FROM v_nb_sessions GROUP BY 1, 2"""), 'v_nb_sessions has no holds')
+-- MAGIC     h['day'] = h.hold_start.dt.floor('D')
+-- MAGIC     # cut: the attach to other compute came before the idle timeout
+-- MAGIC     h['cut'] = (pd.to_datetime(h.moved_at) < h.last_activity + pd.Timedelta(minutes=idle)).astype(bool)
+-- MAGIC     h['length'] = h.hold_end - h.hold_start
+-- MAGIC     d = h.groupby(['session_id', 'day'], as_index=False).agg(
+-- MAGIC         holds=('island', 'size'), commands=('commands', 'sum'), shared=('contributors', 'max'),
+-- MAGIC         cut=('cut', 'max'), length=('length', 'max'))
+-- MAGIC
+-- MAGIC     picks = []                                             # (session, day, why)
+-- MAGIC     def pick(rows, why):
+-- MAGIC         rows = rows[~rows.session_id.isin([s for s, _, _ in picks])]
+-- MAGIC         if len(rows):
+-- MAGIC             picks.append((rows.iloc[0].session_id, rows.iloc[0].day, why))
+-- MAGIC     for s in sessions:
+-- MAGIC         pick(d[d.session_id == s].sort_values('holds', ascending=False), 'chosen in the cell')
+-- MAGIC     if not sessions:
+-- MAGIC         pick(d.sort_values(['holds', 'commands'], ascending=False), 'the most holds in one day')
+-- MAGIC         pick(d[d.shared > 1].sort_values('commands', ascending=False), 'a hold that several notebooks or users share')
+-- MAGIC         pick(d[d.cut.astype(bool)].sort_values('commands', ascending=False), 'an attach to other compute ends the hold')
+-- MAGIC         pick(d.sort_values('length', ascending=False), 'the longest hold')
+-- MAGIC     if not picks:
+-- MAGIC         raise NoChart('v_nb_sessions has none of the sessions that the cell names')
+-- MAGIC
+-- MAGIC     wins = []                                              # (session, why, its holds of that day, from, to)
+-- MAGIC     for s, day, why in picks:
+-- MAGIC         g = h[(h.session_id == s) & (h.day == day)].sort_values('hold_start')
+-- MAGIC         pad = max((g.hold_end.max() - g.hold_start.min()) * 0.04, pd.Timedelta(minutes=15))
+-- MAGIC         wins.append((s, why, g, g.hold_start.min() - pad, g.hold_end.max() + pad))
+-- MAGIC     cond = ' OR '.join(f"(compute_id = '{s}' AND event_time >= TIMESTAMP '{a}' AND event_time <= TIMESTAMP '{b}')"
+-- MAGIC                        for s, _, _, a, b in wins)
+-- MAGIC     ev = q(f"""
+-- MAGIC         SELECT compute_id AS session_id, event_time, action_name FROM v_nb_audit
+-- MAGIC         WHERE notebook_id IS NOT NULL AND ({cond})
+-- MAGIC           AND ((action_name = 'attachNotebook' AND ok) OR action_name IN ('submitCommand', 'runCommand'))""")
+-- MAGIC
+-- MAGIC     fig, axs = panel(
+-- MAGIC         'N1. From audit events to holds',
+-- MAGIC         f'A gap of more than {idle} minutes between events ends a hold. '
+-- MAGIC         f'A hold counts until {idle} minutes after its last event.',
+-- MAGIC         [Line2D([], [], marker='v', color=INK, linestyle='', markersize=7, label='attach'),
+-- MAGIC          Line2D([], [], marker='|', color=INK2, linestyle='', markersize=9, label='command'),
+-- MAGIC          Patch(color=NB, label='hold: first event to last event'),
+-- MAGIC          Patch(color=NB, alpha=0.35, label=f'hold: the {idle} minutes after the last event'),
+-- MAGIC          Line2D([], [], marker='X', color=INK, linestyle='', markersize=7, label='attach to other compute')],
+-- MAGIC         rows=len(wins), size=(11, 1.3 * len(wins)))
+-- MAGIC     for ax, (s, why, g, a, b) in zip(np.atleast_1d(axs), wins):
+-- MAGIC         e = ev[ev.session_id == s]
+-- MAGIC         att = e[e.action_name == 'attachNotebook'].event_time
+-- MAGIC         ax.vlines(num(e[e.action_name != 'attachNotebook'].event_time), 0.8, 1.2, color=INK2, linewidth=0.7)
+-- MAGIC         ax.plot(num(att), np.full(len(att), 1.45), 'v', color=INK, markersize=7, markeredgecolor=SURFACE, markeredgewidth=1)
+-- MAGIC         hbars(ax, 0, g.hold_start, g.last_activity, NB, height=0.5)
+-- MAGIC         hbars(ax, 0, g.last_activity, g.hold_end, NB, height=0.5, alpha=0.35)
+-- MAGIC         prev = None
+-- MAGIC         for r in g.itertuples():
+-- MAGIC             ax.annotate(dur(r.length), (num(r.hold_start), 0.25), xytext=(0, 2), textcoords='offset points',
+-- MAGIC                         fontsize=8, color=INK2)
+-- MAGIC             if r.cut:
+-- MAGIC                 ax.plot(num(r.moved_at), 0, 'X', color=INK, markersize=7, markeredgecolor=SURFACE, markeredgewidth=1, zorder=3)
+-- MAGIC             if prev is not None and r.hold_start - prev > 0.12 * (b - a):      # a gap that is wide enough for a label
+-- MAGIC                 ax.annotate('', xy=(num(r.hold_start), 1), xytext=(num(prev), 1),
+-- MAGIC                             arrowprops=dict(arrowstyle='<->', color=MUTED, linewidth=0.8, shrinkA=3, shrinkB=3))
+-- MAGIC                 ax.text((num(prev) + num(r.hold_start)) / 2, 1.12, f'no event for {dur(r.hold_start - prev)}',
+-- MAGIC                         ha='center', va='bottom', fontsize=8, color=INK2)
+-- MAGIC             prev = r.last_activity
+-- MAGIC         shares = g[g.contributors > 1].shares
+-- MAGIC         ax.set_title(f'Session {s}: {why}' + (f' (shares by commands: {shares.iloc[0]})' if len(shares) else ''), loc='left')
+-- MAGIC         ax.set_yticks([0, 1])
+-- MAGIC         ax.set_yticklabels(['holds', 'events'])
+-- MAGIC         ax.set_ylim(-0.5, 1.8)
+-- MAGIC         ax.grid(False, axis='y')
+-- MAGIC         time_axis(ax, a, b)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def match_chart():
+-- MAGIC     """N2a. The notebook GPU-hours of each match: first event to last event, and the idle timeout."""
+-- MAGIC     d = need(q("""
+-- MAGIC         SELECT nb_match, COUNT(DISTINCT session_id, island) AS holds, SUM(activity_s * gpus) / 3600.0 AS active,
+-- MAGIC                SUM((hold_s - activity_s) * gpus) / 3600.0 AS idle
+-- MAGIC         FROM v_nb_reserved_sessions GROUP BY 1 ORDER BY 3 DESC"""), 'v_nb_reserved_sessions has no holds')
+-- MAGIC     name = {'reserved': 'reserved', 'on-demand GPU': 'on-demand GPU (left out)', 'recent': 'recent (left out)'}
+-- MAGIC     fig, ax = panel(
+-- MAGIC         'N2a. Notebook GPU-hours by match',
+-- MAGIC         "A hold is 'reserved' when its notebook has no on-demand GPU billing in the time of the hold. "
+-- MAGIC         'Only these holds go on.',
+-- MAGIC         [Patch(color=NB, label='first event to last event'), Patch(color=NB, alpha=0.35, label='idle timeout after the last event')],
+-- MAGIC         size=(11, 0.55 + 0.36 * len(d)))
+-- MAGIC     rows_chart(ax, [name.get(m, m) for m in d.nb_match], [(d.active, NB, 1), (d.idle, NB, 0.35)],
+-- MAGIC                notes=[f'{short(a + i)} GPU-hours in {h:,} holds. {100 * i / max(a + i, 1e-9):.0f}% is idle timeout.'
+-- MAGIC                       for a, i, h in zip(d.active, d.idle, d.holds)])
+-- MAGIC     ax.set_xlim(0, max((d.active + d.idle).max(), 1e-9) * 1.6)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def gap_chart(session=None):
+-- MAGIC     """N2d. One session: the holds that each setting of the longest gap makes from the same events."""
+-- MAGIC     p = params()
+-- MAGIC     idle = int(p.nb_idle_timeout_min)
+-- MAGIC     first = f"(session_id = '{session}') DESC, " if session else ''
+-- MAGIC     ev = need(q(f"""
+-- MAGIC         WITH res AS (
+-- MAGIC           SELECT workspace_id, session_id FROM v_nb_reserved_sessions GROUP BY 1, 2
+-- MAGIC           HAVING MIN(nb_match) = 'reserved' AND MAX(nb_match) = 'reserved'
+-- MAGIC         ),
+-- MAGIC         ev AS (     -- the events of the reserved sessions, as N2d reads them
+-- MAGIC           SELECT e.workspace_id, e.compute_id AS session_id, e.action_name, e.event_time AS end_t,
+-- MAGIC                  IF(e.action_name = 'runCommand',
+-- MAGIC                     timestamp_millis(unix_millis(e.event_time) - CAST(COALESCE(e.exec_s, 0) * 1000 AS BIGINT)),
+-- MAGIC                     e.event_time) AS start_t
+-- MAGIC           FROM v_nb_audit e
+-- MAGIC           JOIN res r ON r.workspace_id = e.workspace_id AND r.session_id = e.compute_id
+-- MAGIC           CROSS JOIN v_params p
+-- MAGIC           WHERE e.notebook_id IS NOT NULL AND e.event_time < p.until
+-- MAGIC             AND ((e.action_name = 'attachNotebook' AND e.ok) OR e.action_name IN ('submitCommand', 'runCommand'))
+-- MAGIC         ),
+-- MAGIC         gaps AS (
+-- MAGIC           SELECT workspace_id, session_id, start_t, end_t,
+-- MAGIC                  LAG(end_t) OVER (PARTITION BY workspace_id, session_id ORDER BY start_t, end_t) AS prev_t
+-- MAGIC           FROM ev
+-- MAGIC         ),
+-- MAGIC         pick AS (   -- one session: 3 days or less if there is one, with the most gaps of 1 to 8 hours
+-- MAGIC           SELECT workspace_id, session_id FROM gaps GROUP BY 1, 2
+-- MAGIC           ORDER BY {first}(TIMESTAMPDIFF(HOUR, MIN(start_t), MAX(end_t)) <= 72) DESC,
+-- MAGIC                    SUM(IF(TIMESTAMPDIFF(MINUTE, prev_t, start_t) BETWEEN 61 AND 480, 1, 0)) DESC, COUNT(*) DESC
+-- MAGIC           LIMIT 1
+-- MAGIC         )
+-- MAGIC         SELECT ev.session_id, ev.action_name, ev.start_t, ev.end_t
+-- MAGIC         FROM ev JOIN pick USING (workspace_id, session_id) ORDER BY start_t, end_t"""), 'no reserved notebook session')
+-- MAGIC     s0, s1 = ev.start_t.to_numpy(), ev.end_t.to_numpy()
+-- MAGIC
+-- MAGIC     def holds(gap):
+-- MAGIC         """The holds of the session when a gap of up to `gap` minutes does not end a hold. None: no gap ends a hold."""
+-- MAGIC         out, a, last = [], s0[0], s1[0]
+-- MAGIC         for x, y in zip(s0[1:], s1[1:]):
+-- MAGIC             if gap is not None and x > last + np.timedelta64(gap, 'm'):
+-- MAGIC                 out.append((a, last))
+-- MAGIC                 a, last = x, y
+-- MAGIC             else:
+-- MAGIC                 last = max(last, y)
+-- MAGIC         out.append((a, last))
+-- MAGIC         t = pd.DataFrame(out, columns=['start', 'last'])
+-- MAGIC         return t.assign(end=(t['last'] + pd.Timedelta(minutes=idle)).clip(upper=p.until))
+-- MAGIC
+-- MAGIC     settings = [60, 120, 240, 480, 1440, None]              # the settings of N2d
+-- MAGIC     tabs = [holds(g) for g in settings]
+-- MAGIC     a, b = ev.start_t.min(), max(t.end.max() for t in tabs)
+-- MAGIC     pad = max((b - a) * 0.03, pd.Timedelta(minutes=5))
+-- MAGIC     fig, ax = panel(
+-- MAGIC         f'N2d. Session {ev.session_id.iloc[0]} under six settings of the longest gap',
+-- MAGIC         'Each row makes holds from the same events. A longer setting joins holds across the gaps, '
+-- MAGIC         'so the session counts more GPU-hours.',
+-- MAGIC         [Line2D([], [], marker='v', color=INK, linestyle='', markersize=7, label='attach'),
+-- MAGIC          Line2D([], [], marker='|', color=INK2, linestyle='', markersize=9, label='command'),
+-- MAGIC          Patch(color=NB, label='holds with the setting of N1'), Patch(color=OTHER, label='holds with a longer setting'),
+-- MAGIC          Patch(color=OTHER, alpha=0.35, label='idle timeout after the last event')],
+-- MAGIC         size=(11, 2.5))
+-- MAGIC     att = ev[ev.action_name == 'attachNotebook'].end_t
+-- MAGIC     ax.vlines(num(ev[ev.action_name != 'attachNotebook'].end_t), -0.25, 0.25, color=INK2, linewidth=0.7)
+-- MAGIC     ax.plot(num(att), np.full(len(att), -0.42), 'v', color=INK, markersize=6, markeredgecolor=SURFACE, markeredgewidth=1)
+-- MAGIC     for i, (g, t) in enumerate(zip(settings, tabs), start=1):
+-- MAGIC         color = NB if g == idle else OTHER
+-- MAGIC         hbars(ax, i, t.start, t['last'], color, height=0.5)
+-- MAGIC         hbars(ax, i, t['last'], t.end, color, height=0.5, alpha=0.35)
+-- MAGIC         ax.annotate(f'{len(t)} hold' + ('s' if len(t) > 1 else '') + f', {p.nb_gpus * hours(t.end - t.start).sum():,.0f} GPU-hours',
+-- MAGIC                     xy=(1, i), xycoords=('axes fraction', 'data'), xytext=(5, 0), textcoords='offset points', va='center',
+-- MAGIC                     fontsize=8.5, color=INK2, annotation_clip=False)
+-- MAGIC     ax.set_yticks(range(len(settings) + 1))
+-- MAGIC     ax.set_yticklabels(['events'] + ['never split' if g is None else f'{g:,} min' + (' (N1)' if g == idle else '') for g in settings])
+-- MAGIC     ax.set_ylim(len(settings) + 0.6, -0.8)
+-- MAGIC     ax.grid(False, axis='y')
+-- MAGIC     time_axis(ax, a - pad, b + pad)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def policy_source_chart():
+-- MAGIC     """N3a. The reserved notebook GPU-hours by the billing line that gave the policy of the hold."""
+-- MAGIC     d = need(q("""
+-- MAGIC         SELECT policy_source, COUNT(DISTINCT notebook_id) AS notebooks, SUM(hold_s * gpus) / 3600.0 AS gpu_hours
+-- MAGIC         FROM v_nb_session_policy GROUP BY 1 ORDER BY policy_source IS NULL, 3 DESC"""), 'v_nb_session_policy has no holds')
+-- MAGIC     name = {'same user, before start': 'a billing line of the same user, before the start of the hold',
+-- MAGIC             'same user, after start': 'a billing line of the same user, after the start of the hold',
+-- MAGIC             'other user, before start': 'a billing line of a different user, before the start of the hold',
+-- MAGIC             'other user, after start': 'a billing line of a different user, after the start of the hold'}
+-- MAGIC     found = d.policy_source.notna()
+-- MAGIC     total = max(d.gpu_hours.sum(), 1e-9)
+-- MAGIC     fig, ax = panel(
+-- MAGIC         'N3a. Where the policy of a reserved notebook hold comes from',
+-- MAGIC         f'N3 finds a policy for {100 * d[found].gpu_hours.sum() / total:.0f}% of the reserved notebook GPU-hours. '
+-- MAGIC         'The policy comes from a billing line of the same notebook.',
+-- MAGIC         [Patch(color=NB, label='the hold has a policy'), Patch(color=GRAY, label='the hold has no policy')],
+-- MAGIC         size=(11, 0.55 + 0.36 * len(d)))
+-- MAGIC     rows_chart(ax, [name.get(s, s) if f else 'the notebook has no billing line with a policy' for s, f in zip(d.policy_source, found)],
+-- MAGIC                [(d.gpu_hours.where(found, 0), NB, 1), (d.gpu_hours.where(~found, 0), GRAY, 1)],
+-- MAGIC                notes=[f'{short(v)} ({100 * v / total:.0f}%), {n:,} notebooks' for v, n in zip(d.gpu_hours, d.notebooks)])
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def resolution_chart():
+-- MAGIC     """N4b. The reserved notebook GPU-hours by the rule of N4 that decided, with and without a policy."""
+-- MAGIC     d = need(q("""
+-- MAGIC         SELECT resolution, policy_id IS NULL AS n3_null, resolved_policy_id IS NOT NULL AS resolved,
+-- MAGIC                SUM(hold_s * gpus) / 3600.0 AS gpu_hours
+-- MAGIC         FROM v_nb_session_policy_resolved GROUP BY 1, 2, 3"""), 'v_nb_session_policy_resolved has no holds')
+-- MAGIC     d['n3_null'], d['resolved'] = d.n3_null.astype(bool), d.resolved.astype(bool)
+-- MAGIC     order = d.groupby('resolution').gpu_hours.sum().sort_values(ascending=False).index
+-- MAGIC     part = lambda rows: rows.groupby('resolution').gpu_hours.sum().reindex(order, fill_value=0)
+-- MAGIC     total, gap = max(d.gpu_hours.sum(), 1e-9), d[d.n3_null].gpu_hours.sum()
+-- MAGIC     fig, (ax, bx) = panel(
+-- MAGIC         'N4b. What each rule of N4 decides',
+-- MAGIC         f'After N3, {100 * (1 - gap / total):.0f}% of the reserved notebook GPU-hours have a policy. '
+-- MAGIC         f'After N4, {100 * d[d.resolved].gpu_hours.sum() / total:.0f}% have a policy.',
+-- MAGIC         [Patch(color=NB, label='has a policy after N4'), Patch(color=GRAY, label='has no policy after N4')],
+-- MAGIC         cols=2, size=(11, 0.6 + 0.36 * len(order)))
+-- MAGIC     rows_chart(ax, list(order), [(part(d[d.resolved]), NB, 1), (part(d[~d.resolved]), GRAY, 1)])
+-- MAGIC     rows_chart(bx, list(order), [(part(d[d.n3_null & d.resolved]), NB, 1), (part(d[d.n3_null & ~d.resolved]), GRAY, 1)])
+-- MAGIC     ax.set_title('All reserved notebook GPU-hours', loc='left')
+-- MAGIC     bx.set_title(f'Only the {short(gap)} GPU-hours that N3 left with no policy', loc='left')
+-- MAGIC     bx.set_yticklabels([])
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def wait_chart(day=None):
+-- MAGIC     """A4. One time when the count is above the reservation: the count before and after, and each job run."""
+-- MAGIC     p = params()
+-- MAGIC     cap = int(p.reserved_nodes)
+-- MAGIC     raw = need(units_before(), 'v_attributed_raw has no units')
+-- MAGIC     fixed = units_after(raw)
+-- MAGIC     jobs, kept = raw[raw.workload == 'job'], fixed[fixed.workload == 'job']
+-- MAGIC     before = node_steps(raw, columns=['notebook', 'job'])
+-- MAGIC     after = node_steps(fixed, columns=['notebook', 'job'])
+-- MAGIC
+-- MAGIC     # the times when the count before the correction is above the reservation. Times less than 3 hours apart are one.
+-- MAGIC     total, t = before.sum(axis=1).to_numpy(), before.index
+-- MAGIC     above = (total[:-1] - cap) * hours(t[1:] - t[:-1]).to_numpy()          # node-hours above the reservation, per step
+-- MAGIC     spans = []                                                              # [from, to, node-hours above]
+-- MAGIC     for i in np.nonzero(above > 0)[0]:
+-- MAGIC         if spans and t[i] - spans[-1][1] <= pd.Timedelta(hours=3):
+-- MAGIC             spans[-1][1], spans[-1][2] = t[i + 1], spans[-1][2] + above[i]
+-- MAGIC         else:
+-- MAGIC             spans.append([t[i], t[i + 1], above[i]])
+-- MAGIC     if day:
+-- MAGIC         spans = [s for s in spans if s[0] < pd.Timestamp(day) + pd.Timedelta(days=1) and s[1] > pd.Timestamp(day)]
+-- MAGIC     if not spans:
+-- MAGIC         raise NoChart('the count is not above the reservation' + (f' on {day}' if day else '')
+-- MAGIC                       + ', so v_job_holds takes no time out')
+-- MAGIC     a, b, over = max(spans, key=lambda s: s[2])
+-- MAGIC     pad = max((b - a) * 0.15, pd.Timedelta(hours=2))
+-- MAGIC     a, b = a - pad, min(b + pad, a + pd.Timedelta(hours=60))
+-- MAGIC
+-- MAGIC     # the job runs in this time. If there are too many to draw, the runs with the most wait stay.
+-- MAGIC     runs = jobs[(jobs.end_time > a) & (jobs.start_time < b)].copy()
+-- MAGIC     k = kept[(kept.end_time > a) & (kept.start_time < b)]
+-- MAGIC     inside = lambda df: hours(df.end_time.clip(upper=b) - df.start_time.clip(lower=a))
+-- MAGIC     runs['wait'] = inside(runs) - runs.unit_id.map(inside(k).groupby(k.unit_id).sum()).fillna(0)
+-- MAGIC     more = max(len(runs) - 45, 0)
+-- MAGIC     runs = runs.sort_values('wait', ascending=False).head(45).sort_values(['start_time', 'unit_id']).reset_index(drop=True)
+-- MAGIC     row = dict(zip(runs.unit_id, runs.index))
+-- MAGIC     k = k[k.unit_id.isin(row)]
+-- MAGIC
+-- MAGIC     fig, (ax, gx) = panel(
+-- MAGIC         f'A4. {a:%b %d, %H:%M} to {b:%b %d, %H:%M}: the wait that v_job_holds takes out of the job runs',
+-- MAGIC         f'Before the correction, the count is {over * p.nb_gpus:,.0f} GPU-hours above the reservation in this time.\n'
+-- MAGIC         'The notebook holds count first. Then the job runs count, the oldest first, while their nodes fit.',
+-- MAGIC         [Patch(color=NB, label='notebook holds'), Patch(color=JOB, label='job runs on their nodes'),
+-- MAGIC          Patch(color=GRAY, label='job runs that wait (taken out)'),
+-- MAGIC          Line2D([], [], color=INK2, linewidth=1.2, label='count before the correction')],
+-- MAGIC         rows=2, heights=[2.3, 0.35 + 0.17 * len(runs)], sharex=True)
+-- MAGIC     s = pd.concat([window(before, a, b).sum(axis=1).rename('before'), window(after, a, b)], axis=1).sort_index().ffill()
+-- MAGIC     top = stack_steps(ax, s[['notebook', 'job']], {'notebook': NB, 'job': JOB})
+-- MAGIC     ax.fill_between(num(s.index), top, s.before.to_numpy(dtype=float), step='post', color=GRAY, alpha=0.6, linewidth=0)
+-- MAGIC     ax.step(num(s.index), s.before, where='post', color=INK2, linewidth=1.1)
+-- MAGIC     cap_line(ax, cap)
+-- MAGIC     ax.set_ylabel('nodes')
+-- MAGIC     ax.set_ylim(0, max(s.before.max(), cap) * 1.08)
+-- MAGIC     ax.tick_params(labelbottom=False)
+-- MAGIC     hbars(gx, runs.index, runs.start_time, runs.end_time, GRAY)
+-- MAGIC     hbars(gx, k.unit_id.map(row), k.start_time, k.end_time, JOB)
+-- MAGIC     gx.set_title('The job runs in this time, the oldest first'
+-- MAGIC                  + (f' ({more} more runs with less wait are not in the chart)' if more else ''), loc='left')
+-- MAGIC     gx.set_yticks(runs.index)
+-- MAGIC     gx.set_yticklabels([f'run {u} · {n} node' + ('s' if n > 1 else '') for u, n in zip(runs.unit_id, runs.nodes)], fontsize=7.5)
+-- MAGIC     gx.set_ylim(len(runs) - 0.4, -0.6)
+-- MAGIC     gx.grid(False, axis='y')
+-- MAGIC     time_axis(gx, a, b)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def wait_totals_chart():
+-- MAGIC     """A4b. The wait per month of the run start, and the largest count of each day before and after the correction."""
+-- MAGIC     p = params()
+-- MAGIC     cap = int(p.reserved_nodes)
+-- MAGIC     m = need(q("""
+-- MAGIC         SELECT date_trunc('MONTH', start_time) AS month, SUM(hold_s * gpus) / 3600.0 AS kept, SUM(wait_s * gpus) / 3600.0 AS wait
+-- MAGIC         FROM v_attributed WHERE workload = 'job' AND counted_hold_s IS NOT NULL GROUP BY 1 ORDER BY 1"""),
+-- MAGIC              'v_attributed has no job run with a hold')
+-- MAGIC     # the count of nodes before and after the correction, and its largest value in each day
+-- MAGIC     raw = need(units_before(), 'v_attributed_raw has no units')
+-- MAGIC     days = pd.date_range(p.since.floor('D'), p.until.floor('D'), freq='D')
+-- MAGIC     before = daily_max(node_steps(raw).sum(axis=1), days)
+-- MAGIC     after = daily_max(node_steps(units_after(raw)).sum(axis=1), days)
+-- MAGIC     wait, counted = m.wait.sum(), max((m.kept + m.wait).sum(), 1e-9)
+-- MAGIC     fig, (ax, bx) = panel(
+-- MAGIC         'A4b. The wait that A4 takes out of the job runs',
+-- MAGIC         f'The correction takes out {short(wait)} GPU-hours. That is {100 * wait / counted:.1f}% of the GPU-hours '
+-- MAGIC         'that the timeline counts for the job runs.',
+-- MAGIC         [Patch(color=JOB, label='job runs on their nodes'), Patch(color=GRAY, label='wait, or count before the correction'),
+-- MAGIC          Line2D([], [], color=INK2, linewidth=1.8, label='count after the correction')],
+-- MAGIC         cols=2, widths=[2, 5], size=(11, 2.8))
+-- MAGIC     x = np.arange(len(m))
+-- MAGIC     ax.bar(x, m.kept, width=0.3, color=JOB, edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC     ax.bar(x, m.wait, bottom=m.kept, width=0.3, color=GRAY, edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC     for i, (k, w) in enumerate(zip(m.kept, m.wait)):
+-- MAGIC         ax.annotate(f'{short(w)}\n({100 * w / max(k + w, 1e-9):.0f}%)', (i, k + w), xytext=(0, 3), textcoords='offset points',
+-- MAGIC                     ha='center', fontsize=8, color=INK2, linespacing=1.2)
+-- MAGIC     ax.set_title('Job GPU-hours per month of the run start', loc='left')
+-- MAGIC     ax.set_xticks(x)
+-- MAGIC     ax.set_xticklabels([f'{d:%b}' for d in m.month])
+-- MAGIC     ax.set_xlim(-0.6, len(m) - 0.4)
+-- MAGIC     ax.set_ylim(0, max((m.kept + m.wait).max(), 1e-9) * 1.25)
+-- MAGIC     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: short(v)))
+-- MAGIC     ax.grid(False, axis='x')
+-- MAGIC     bx.bar(num(days) + 0.5, before, width=0.8, color=GRAY, linewidth=0, zorder=2)
+-- MAGIC     bx.step(np.append(num(days), num(days[-1]) + 1), np.append(after, after.iloc[-1]), where='post', color=INK2,
+-- MAGIC             linewidth=1.8, zorder=3)
+-- MAGIC     cap_line(bx, cap)
+-- MAGIC     bx.set_title('Pool: the largest count of nodes at one moment of each day', loc='left')
+-- MAGIC     bx.set_ylim(0, max(before.max(), cap) * 1.1)
+-- MAGIC     bx.grid(False, axis='x')
+-- MAGIC     time_axis(bx, days[0], days[-1] + pd.Timedelta(days=1))
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def months_chart(by):
+-- MAGIC     """A5a, A6, A7f. The GPU-hours of each month, stacked by policy, team or use case, on the reservation of the month."""
+-- MAGIC     if by == 'policy':
+-- MAGIC         name, none, sql = 'A5a. Reserved GPU-hours per usage policy per month', '(no policy found)', """
+-- MAGIC             SELECT d.month, d.gpu_hours,
+-- MAGIC                    COALESCE(concat(u.use_cases, ' (', left(d.policy_id, 8), ')'), concat('policy ', left(d.policy_id, 8))) AS key
+-- MAGIC             FROM v_policy_dbus d
+-- MAGIC             LEFT JOIN (SELECT policy_id, concat_ws(' / ', sort_array(collect_set(use_case_name))) AS use_cases
+-- MAGIC                        FROM v_policy_use_cases GROUP BY 1) u USING (policy_id)"""
+-- MAGIC     elif by == 'team':
+-- MAGIC         name, none, sql = 'A6. Reserved GPU-hours per team per month', '(no team)', """
+-- MAGIC             SELECT date_trunc('MONTH', start_time) AS month, team AS key, SUM(hold_s * gpus) / 3600.0 AS gpu_hours
+-- MAGIC             FROM v_attributed WHERE hold_s IS NOT NULL GROUP BY 1, 2"""
+-- MAGIC     elif by == 'use_case':
+-- MAGIC         name, none, sql = 'A7f. Reserved GPU-hours per use case per month', '(no use case)', """
+-- MAGIC             SELECT date_trunc('MONTH', u.start_time) AS month, u.use_case AS key,
+-- MAGIC                    SUM(u.nodes * p.nb_gpus * TIMESTAMPDIFF(SECOND, u.start_time, u.end_time)) / 3600.0 AS gpu_hours
+-- MAGIC             FROM v_unit_intervals u CROSS JOIN v_params p GROUP BY 1, 2"""
+-- MAGIC     else:
+-- MAGIC         raise NoChart("the chart is by 'policy', 'team' or 'use_case'")
+-- MAGIC     p = params()
+-- MAGIC     d = need(q(sql), 'the table has no GPU-hours')
+-- MAGIC     d = d.assign(key=d.key.fillna(none))
+-- MAGIC     top, order, colors, rest = key_colors(d.groupby('key').gpu_hours.sum(), none)
+-- MAGIC     d = d.assign(key=d.key.where(d.key.isin(top + [none]), rest))
+-- MAGIC     t = d.pivot_table(index='month', columns='key', values='gpu_hours', aggfunc='sum', fill_value=0).sort_index()
+-- MAGIC     # the reservation of each month: reserved_gpus for every hour of the month between since and until
+-- MAGIC     ends = t.index + pd.offsets.MonthBegin(1)
+-- MAGIC     res = np.array([p.reserved_gpus * max(hours(min(b, p.until) - max(a, p.since)), 0) for a, b in zip(t.index, ends)])
+-- MAGIC     fig, (ax, lx) = panel(
+-- MAGIC         name, 'Jobs and notebooks together. The label is the GPU-hours of the month, and their part of the reservation.',
+-- MAGIC         cols=2, widths=[2.4, 1], size=(11, 3.1))
+-- MAGIC     lx.axis('off')
+-- MAGIC     lx.legend(handles=[Patch(color=colors[k], label=k) for k in reversed(order)]
+-- MAGIC               + [Patch(color=GRID, label='the reservation of the month')],
+-- MAGIC               loc='center left', bbox_to_anchor=(0, 0.5), borderaxespad=0, handlelength=1.5, labelcolor=INK2)
+-- MAGIC     x, base = np.arange(len(t)), np.zeros(len(t))
+-- MAGIC     ax.bar(x, res, width=0.52, color=GRID, linewidth=0, zorder=1)
+-- MAGIC     for k in order:
+-- MAGIC         v = t[k].to_numpy(dtype=float)
+-- MAGIC         ax.bar(x, v, bottom=base, width=0.3, color=colors[k], edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC         base = base + v
+-- MAGIC     for i in range(len(t)):
+-- MAGIC         share = f' ({100 * base[i] / res[i]:.0f}%)' if res[i] else ''
+-- MAGIC         ax.annotate(short(base[i]) + share, (x[i], max(base[i], res[i])), xytext=(0, 3), textcoords='offset points',
+-- MAGIC                     ha='center', fontsize=8.5, color=INK2)
+-- MAGIC     ax.set_xticks(x)
+-- MAGIC     ax.set_xticklabels([f'{m:%b %Y}' for m in t.index])
+-- MAGIC     ax.set_xlim(-0.6, len(t) - 0.4)
+-- MAGIC     ax.set_ylim(0, max(res.max(), base.max(), 1e-9) * 1.12)
+-- MAGIC     ax.set_ylabel('GPU-hours')
+-- MAGIC     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: short(v)))
+-- MAGIC     ax.grid(False, axis='x')
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def day_chart(day=None, color_by='workload'):
+-- MAGIC     """A7. One day: the count of nodes at each moment with the peak of the day, and the units on lanes."""
+-- MAGIC     p = params()
+-- MAGIC     cap = int(p.reserved_nodes)
+-- MAGIC     if color_by not in ('workload', 'team', 'use_case'):
+-- MAGIC         raise NoChart("color_by is 'workload', 'team' or 'use_case'")
+-- MAGIC     pk = need(q("SELECT day, peak_nodes, peak_at FROM v_daily_peaks WHERE dim = 'pool' ORDER BY peak_nodes DESC, day DESC"),
+-- MAGIC               'v_daily_peaks has no pool rows')
+-- MAGIC     if day:
+-- MAGIC         pk = need(pk[pk.day == pd.Timestamp(day)], f'v_daily_peaks has no pool row for {day}')
+-- MAGIC     a, peak, at = pk.iloc[0].day, int(pk.iloc[0].peak_nodes), pk.iloc[0].peak_at
+-- MAGIC     b = a + pd.Timedelta(days=1)
+-- MAGIC     none = {'workload': None, 'team': '(no team)', 'use_case': '(no use case)'}[color_by]
+-- MAGIC     key = 'workload' if color_by == 'workload' else f"COALESCE({color_by}, '{none}')"
+-- MAGIC     # the units that hold a node on that day, as whole nodes (the same rule as v_daily_peaks)
+-- MAGIC     iv = need(q(f"""
+-- MAGIC         SELECT unit_id, start_time, end_time, CAST(CEIL(ROUND(SUM(nodes), 6)) AS INT) AS nodes, max_by({key}, nodes) AS key
+-- MAGIC         FROM v_unit_intervals WHERE end_time > TIMESTAMP '{a}' AND start_time < TIMESTAMP '{b}'
+-- MAGIC         GROUP BY 1, 2, 3"""), f'no unit holds a node on {a:%Y-%m-%d}')
+-- MAGIC     if color_by == 'workload':
+-- MAGIC         order, colors = ['notebook', 'job'], {'notebook': NB, 'job': JOB}
+-- MAGIC         names = {'notebook': 'notebook holds', 'job': 'job runs'}
+-- MAGIC     else:
+-- MAGIC         # the colors go by the GPU-hours of the whole window, so a team or a use case has the color that it has in A6 or A7f
+-- MAGIC         total = q(f"SELECT {key} AS key, SUM(hold_s * gpus) AS total FROM v_attributed GROUP BY 1" if color_by == 'team' else
+-- MAGIC                   f"SELECT {key} AS key, SUM(nodes * TIMESTAMPDIFF(SECOND, start_time, end_time)) AS total FROM v_unit_intervals GROUP BY 1")
+-- MAGIC         top, order, colors, rest = key_colors(total.set_index('key').total.fillna(0), none)
+-- MAGIC         iv['key'] = iv.key.where(iv.key.isin(top + [none]), rest)
+-- MAGIC         order = [k for k in order if (iv.key == k).any()]
+-- MAGIC         names = {k: k for k in order}
+-- MAGIC     L = lanes(iv)
+-- MAGIC     n_lanes = int(L.lane.max()) + 1
+-- MAGIC
+-- MAGIC     fig, (ax, lx) = panel(
+-- MAGIC         f'A7. {a:%A, %B %d}: the units of one day, and the peak of the day',
+-- MAGIC         f'The pool peak of this day is {peak} of {cap} nodes, at {at:%H:%M}. '
+-- MAGIC         'A lane is not a real node: the data does not say which node a unit had.',
+-- MAGIC         [Patch(color=colors[k], label=names[k]) for k in order]
+-- MAGIC         + [Line2D([], [], marker='o', color=INK, linestyle='', markersize=7, label='the peak of the day')],
+-- MAGIC         rows=2, heights=[2.1, 0.35 + 0.16 * max(n_lanes, 6)], sharex=True)
+-- MAGIC     stack_steps(ax, window(node_steps(iv, 'key', order), a, b), colors)
+-- MAGIC     cap_line(ax, cap)
+-- MAGIC     ax.plot(num(at), peak, 'o', color=INK, markersize=8, markeredgecolor=SURFACE, markeredgewidth=2, zorder=5)
+-- MAGIC     ax.set_ylabel('nodes held')
+-- MAGIC     ax.set_ylim(0, max(peak, cap) * 1.12)
+-- MAGIC     ax.tick_params(labelbottom=False)
+-- MAGIC     hbars(lx, L.lane, L.start_time, L.end_time, L.key.map(colors).tolist(), height=0.74)
+-- MAGIC     for x in (ax, lx):
+-- MAGIC         x.axvline(num(at), color=INK, linewidth=0.8, zorder=3)
+-- MAGIC     lx.set_title('The units of the day, each on one lane for each of its nodes', loc='left')
+-- MAGIC     lx.set_ylabel('lanes')
+-- MAGIC     ticks = [i for i in range(n_lanes) if (i + 1) % 5 == 0 or i == 0]
+-- MAGIC     lx.set_yticks(ticks)
+-- MAGIC     lx.set_yticklabels([str(i + 1) for i in ticks])
+-- MAGIC     lx.set_ylim(-0.6, max(n_lanes, 6) - 0.4)
+-- MAGIC     lx.grid(False, axis='y')
+-- MAGIC     time_axis(lx, a, b)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def pool_peaks_chart():
+-- MAGIC     """A7b. The peak nodes of each day: jobs and notebooks together, and each workload alone."""
+-- MAGIC     p = params()
+-- MAGIC     cap = int(p.reserved_nodes)
+-- MAGIC     d = need(q("SELECT day, key, peak_nodes FROM v_daily_peaks WHERE dim IN ('pool', 'workload')"), 'v_daily_peaks has no rows')
+-- MAGIC     t = d.pivot_table(index='day', columns='key', values='peak_nodes', aggfunc='max', fill_value=0).sort_index()
+-- MAGIC     t = t.reindex(columns=['all', 'job', 'notebook'], fill_value=0)
+-- MAGIC     at_cap, over = int((t['all'] >= cap).sum()), int((t['all'] > cap).sum())
+-- MAGIC     fig, axs = panel(
+-- MAGIC         'A7b. Pool: the most nodes held at one moment of each day',
+-- MAGIC         f'The pool held all {cap} nodes of the reservation on {at_cap} of {len(t)} days. '
+-- MAGIC         + (f'{over} days go above the reservation (red): see A7g.' if over else 'No day goes above the reservation.'),
+-- MAGIC         rows=3, size=(11, 3.9), sharex=True)
+-- MAGIC     for ax, (k, color, name) in zip(axs, (('all', INK2, 'Jobs and notebooks together (peak_nodes)'),
+-- MAGIC                                            ('job', JOB, 'Job runs alone (peak_job_nodes)'),
+-- MAGIC                                            ('notebook', NB, 'Notebook holds alone (peak_nb_nodes)'))):
+-- MAGIC         ax.bar(num(t.index) + 0.5, t[k], width=0.8, color=np.where(t[k] > cap, OVER, color), linewidth=0, zorder=2)
+-- MAGIC         cap_line(ax, cap, label=k == 'all')
+-- MAGIC         ax.set_title(name, loc='left')
+-- MAGIC         ax.set_ylim(0, max(t['all'].max(), cap) * 1.12)
+-- MAGIC         ax.grid(False, axis='x')
+-- MAGIC         ax.tick_params(labelbottom=k == 'notebook')
+-- MAGIC     time_axis(axs[-1], t.index[0], t.index[-1] + pd.Timedelta(days=1))
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def peaks_chart(dim, rows=20):
+-- MAGIC     """A7c, A7d, A7e. The peak nodes of each use case, user or team on each day (v_daily_peaks), as a grid."""
+-- MAGIC     if dim not in ('use_case', 'identity', 'team'):
+-- MAGIC         raise NoChart("the chart is by 'use_case', 'identity' or 'team'")
+-- MAGIC     title, how = {
+-- MAGIC         'use_case': ('A7c. Peak nodes per day, by use case',
+-- MAGIC                      "A darker square is a higher peak. '(unknown)' has the units with no use case."),
+-- MAGIC         'identity': ('A7d. Peak nodes per day, by user',
+-- MAGIC                      'A darker square is a higher peak. A user is the run-as identity of a job or the user of a notebook.'),
+-- MAGIC         'team': ('A7e. Peak nodes per day, by team',
+-- MAGIC                  "A darker square is a higher peak. '(unknown)' has the units with no team.")}[dim]
+-- MAGIC     d = need(q(f"SELECT day, key, peak_nodes FROM v_daily_peaks WHERE dim = '{dim}' AND peak_nodes > 0"),
+-- MAGIC              f"v_daily_peaks has no peak for '{dim}'")
+-- MAGIC     t = d.pivot_table(index='key', columns='day', values='peak_nodes', aggfunc='max', fill_value=0)
+-- MAGIC     t = t.loc[t.sum(axis=1).sort_values(ascending=False).index]
+-- MAGIC     more, t = max(len(t) - rows, 0), t.iloc[:rows]
+-- MAGIC     days = pd.date_range(d.day.min(), d.day.max(), freq='D')
+-- MAGIC     t = t.reindex(columns=days, fill_value=0)
+-- MAGIC     if more:
+-- MAGIC         how += f'\nThe chart has the {rows} rows with the most node-days. {more} more are in the table only.'
+-- MAGIC     fig, (ax, cx) = panel(title, how, cols=2, widths=[70, 1], size=(11, max(1.1, 0.45 + 0.22 * len(t))))
+-- MAGIC     edges = np.append(num(days), num(days[-1]) + 1)
+-- MAGIC     mesh = ax.pcolormesh(edges, np.arange(len(t) + 1), np.ma.masked_equal(t.to_numpy(dtype=float), 0), cmap=BLUES,
+-- MAGIC                          vmin=1, vmax=max(float(t.to_numpy().max()), 2), edgecolors=SURFACE, linewidth=0.3)
+-- MAGIC     ax.set_ylim(len(t), 0)
+-- MAGIC     ax.set_yticks(np.arange(len(t)) + 0.5)
+-- MAGIC     ax.set_yticklabels([f'{k if len(str(k)) <= 34 else str(k)[:33] + "…"}   max {int(v)}' for k, v in zip(t.index, t.max(axis=1))])
+-- MAGIC     ax.grid(False)
+-- MAGIC     time_axis(ax, days[0], days[-1] + pd.Timedelta(days=1))
+-- MAGIC     bar = fig.colorbar(mesh, cax=cx)
+-- MAGIC     bar.set_label('peak nodes')
+-- MAGIC     cx.yaxis.set_major_locator(MaxNLocator(nbins=max(2, min(6, len(t))), integer=True))
+-- MAGIC     bar.outline.set_visible(False)
+-- MAGIC
+-- MAGIC
+-- MAGIC @chart
+-- MAGIC def bill_chart():
+-- MAGIC     """B1b. The reserved bill and the GPU-hours that jobs and notebooks held: the whole window, and each week."""
+-- MAGIC     w = need(q("""
+-- MAGIC         SELECT date_trunc('WEEK', d.usage_date) AS week, COUNT(*) AS days, SUM(d.implied_gpu_hours) AS billed,
+-- MAGIC                SUM(COALESCE(j.job_gpu_hours, 0)) AS jobs, SUM(COALESCE(j.nb_gpu_hours, 0)) AS notebooks
+-- MAGIC         FROM v_reserved_daily d
+-- MAGIC         LEFT JOIN (SELECT to_date(start_time) AS usage_date,
+-- MAGIC                           SUM(IF(workload = 'job', hold_s * gpus, 0)) / 3600.0 AS job_gpu_hours,
+-- MAGIC                           SUM(IF(workload = 'notebook', hold_s * gpus, 0)) / 3600.0 AS nb_gpu_hours
+-- MAGIC                    FROM v_attributed GROUP BY 1) j USING (usage_date)
+-- MAGIC         GROUP BY 1 HAVING SUM(d.implied_gpu_hours) > 0 ORDER BY 1"""), 'v_reserved_daily has no billed day')
+-- MAGIC     billed, jobs, notebooks = w.billed.sum(), w.jobs.sum(), w.notebooks.sum()
+-- MAGIC     parts = [('job runs', jobs, JOB, 'white'), ('notebook holds', notebooks, NB, 'white'),
+-- MAGIC              ('held by no unit', max(billed - jobs - notebooks, 0), GRAY, INK)]
+-- MAGIC     whole = sum(v for _, v, _, _ in parts)
+-- MAGIC     fig, (sx, ax) = panel(
+-- MAGIC         'B1b. The reserved bill, and the GPU-hours that jobs and notebooks held',
+-- MAGIC         f'The bill pays for {short(billed)} GPU-hours. The job runs and the notebook holds held '
+-- MAGIC         f'{100 * (jobs + notebooks) / billed:.0f}% of them.',
+-- MAGIC         [Patch(color=c, label=f'{name}: {short(v)} GPU-hours') for name, v, c, _ in parts]
+-- MAGIC         + [Patch(color=GRID, label='the bill of the week')],
+-- MAGIC         rows=2, heights=[0.36, 2.7])
+-- MAGIC     left = 0
+-- MAGIC     for name, v, c, ink in parts:
+-- MAGIC         sx.barh(0, v, left=left, height=0.75, color=c, edgecolor=SURFACE, linewidth=2)
+-- MAGIC         if v / whole > 0.05:
+-- MAGIC             sx.text(left + v / 2, 0, f'{100 * v / whole:.0f}%', ha='center', va='center', color=ink, fontsize=9, fontweight='bold')
+-- MAGIC         left += v
+-- MAGIC     sx.set_xlim(0, whole)
+-- MAGIC     sx.axis('off')
+-- MAGIC     x = num(w.week) + 3.5
+-- MAGIC     ax.bar(x, w.billed, width=5.6, color=GRID, linewidth=0, zorder=1)
+-- MAGIC     ax.bar(x, w.jobs, width=3.2, color=JOB, edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC     ax.bar(x, w.notebooks, bottom=w.jobs, width=3.2, color=NB, edgecolor=SURFACE, linewidth=1, zorder=2)
+-- MAGIC     share = ((w.jobs + w.notebooks) / w.billed)[w.days == 7]
+-- MAGIC     for i in ({share.idxmax(), share.idxmin()} if len(share) else ()):
+-- MAGIC         ax.annotate(f'{100 * share[i]:.0f}%', (x[i], max(w.billed[i], w.jobs[i] + w.notebooks[i])), xytext=(0, 3),
+-- MAGIC                     textcoords='offset points', ha='center', fontsize=8.5, color=INK2)
+-- MAGIC     ax.set_title('Per week. The labels are the full weeks with the highest and the lowest part of the bill.', loc='left')
+-- MAGIC     ax.set_ylabel('GPU-hours per week')
+-- MAGIC     ax.set_ylim(0, max(w.billed.max(), (w.jobs + w.notebooks).max()) * 1.1)
+-- MAGIC     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: short(v)))
+-- MAGIC     ax.grid(False, axis='x')
+-- MAGIC     time_axis(ax, w.week.min(), w.week.max() + pd.Timedelta(days=7))
+-- MAGIC
+-- MAGIC
+-- MAGIC print('The chart code is ready.')
 
 -- COMMAND ----------
 
@@ -377,6 +1300,27 @@ FROM v_reserved_runs
 WHERE spec_match = 'reserved accelerator'
 GROUP BY ALL
 ORDER BY task_runs DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A2b chart. What each hold measure counts
+-- MAGIC The left plot shows the clocks of the 12 runs with the most GPU-hours. A bar starts at the first timeline
+-- MAGIC period of the run and ends at the last period. That length is the span. The colors show the parts of the
+-- MAGIC span that the clocks of the Jobs timeline count. The chart puts the setup at the start and the cleanup at
+-- MAGIC the end, as A4 does.
+-- MAGIC
+-- MAGIC The right plot has the totals of the table: the GPU-hours of all runs under each hold measure. `hold_basis`
+-- MAGIC names the measure that the notebook uses.
+-- MAGIC
+-- MAGIC For an AIR task, the execution clock starts at the submission of the run. So the execution time has the
+-- MAGIC wait for a node in it. A4 · v_job_holds takes that wait out.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A2b chart. What each hold measure counts
+-- MAGIC %python
+-- MAGIC hold_measures_chart()
 
 -- COMMAND ----------
 
@@ -781,6 +1725,30 @@ CROSS JOIN v_params p
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### N1 chart. From audit events to holds
+-- MAGIC The chart shows how N1 makes holds from the audit events of one session. It draws up to four sessions, one
+-- MAGIC day each. To see other sessions, put their IDs in `sessions`.
+-- MAGIC
+-- MAGIC How to read a plot:
+-- MAGIC - The upper row has the events. A triangle is an attach. A short line is a command.
+-- MAGIC - The lower row has the holds. The dark part goes from the first event of the hold to its last event. The
+-- MAGIC   light part is the idle timeout: the session keeps its node for `nb_idle_timeout_min` after the last event.
+-- MAGIC - An arrow marks a gap with no event that is longer than the idle timeout. The hold ends before the gap, and
+-- MAGIC   the next event starts a new hold.
+-- MAGIC - A cross marks an attach of the notebook to other compute. That attach ends the hold before the timeout.
+-- MAGIC
+-- MAGIC The audit has no end time for a command. So a cell that runs for longer than the timeout looks like a gap.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,N1 chart. From audit events to holds
+-- MAGIC %python
+-- MAGIC # sessions: AIR session IDs to draw, such as ['0915-101500-ab12cd34-cnx']. Empty: the chart picks four examples.
+-- MAGIC holds_chart(sessions=[])
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ## N2. Reserved holds, by elimination
 -- MAGIC `v_nb_gpu_billing`: non-reserved serverless GPU / AIR billing rows (both schemas, as in B2). On-demand GPU
 -- MAGIC notebook usage on the `serverless_gpu` schema carries `notebook_id`.
@@ -897,6 +1865,19 @@ JOIN who w USING (workspace_id, nb_match)
 LEFT JOIN k USING (workspace_id)
 GROUP BY h.workspace_id, h.nb_match, w.notebooks, w.users
 ORDER BY h.workspace_id, holds DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### N2a chart. Notebook GPU-hours by match
+-- MAGIC One bar for each match. The dark part is the time from the first event of a hold to its last event. The
+-- MAGIC light part is the idle timeout after the last event. Only the 'reserved' holds go on to N3.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,N2a chart. Notebook GPU-hours by match
+-- MAGIC %python
+-- MAGIC match_chart()
 
 -- COMMAND ----------
 
@@ -1050,6 +2031,27 @@ ORDER BY h.workspace_id, h.gap_min
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### N2d chart. One session under six gap settings
+-- MAGIC The chart shows what the rows of N2d mean, on one session. To see a different session, set `session`.
+-- MAGIC
+-- MAGIC The top row has the events of the session. Each row below it makes holds from the same events, with a
+-- MAGIC different setting for the longest gap that does not end a hold. The orange row is the setting of N1. A
+-- MAGIC longer setting joins holds across the gaps, so the session counts more GPU-hours. The label at the right
+-- MAGIC gives the holds and the GPU-hours of this session under each setting.
+-- MAGIC
+-- MAGIC The table above has the totals for all sessions. This chart does not cut a hold at an attach to other
+-- MAGIC compute, the same as N2d.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,N2d chart. One session under six gap settings
+-- MAGIC %python
+-- MAGIC # session: an AIR session ID. None: the chart picks a session of 3 days or less with the most gaps of 1 to 8 hours.
+-- MAGIC gap_chart(session=None)
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### N2e. Long gaps: re-attached or not?
 -- MAGIC Per the scheduler code (not verified hands-on), the idle clock runs from command *completion*, so a running
 -- MAGIC cell keeps the session alive. After 60 idle minutes the session is terminated and its GPUs released, so running
@@ -1186,6 +2188,19 @@ SELECT policy_source, policy_row_product,
 FROM v_nb_session_policy
 GROUP BY ALL
 ORDER BY gpu_hours DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### N3a chart. Where the policy of a hold comes from
+-- MAGIC One bar for each source of the policy, in reserved notebook GPU-hours. The gray bar has the holds with no
+-- MAGIC policy after N3. N4 works on those holds.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,N3a chart. Where the policy of a hold comes from
+-- MAGIC %python
+-- MAGIC policy_source_chart()
 
 -- COMMAND ----------
 
@@ -1743,6 +2758,21 @@ ORDER BY gpu_hours DESC
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### N4b chart. What each rule of N4 decides
+-- MAGIC One row for each resolution. Orange hours have a policy after N4. Gray hours have no policy.
+-- MAGIC
+-- MAGIC The left plot has all the reserved notebook GPU-hours. The right plot has only the hours that N3 left with
+-- MAGIC no policy, so it shows where that gap went.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,N4b chart. What each rule of N4 decides
+-- MAGIC %python
+-- MAGIC resolution_chart()
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### N4e. Users with use cases that match no policy
 -- MAGIC One row per user N4 ignored a use case for, biggest first: their use cases that map to a policy, and the ones
 -- MAGIC that don't (`unmapped_use_cases`). `null_gpu_hours` had no policy from N3; `resolved_gpu_hours` has one after
@@ -2072,6 +3102,34 @@ FROM x
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A4 chart. The wait that v_job_holds takes out
+-- MAGIC The chart shows the correction of `v_job_holds` at one time when the count goes above the reservation. It
+-- MAGIC picks the time with the largest count above the reservation. To see a time on a different day, set `day`.
+-- MAGIC
+-- MAGIC The upper plot counts nodes:
+-- MAGIC - Orange: the nodes of the notebook holds. They count first.
+-- MAGIC - Blue: the nodes of the job runs that have their nodes.
+-- MAGIC - Gray: the nodes of the job runs that wait. The correction takes this part out.
+-- MAGIC - The dark line is the count before the correction. It goes above the reservation.
+-- MAGIC
+-- MAGIC The lower plot has one row for each job run, the oldest first. Blue is the time when the run is on its
+-- MAGIC nodes. Gray is the time when the run waits, because the notebook holds and the runs above it have the nodes.
+-- MAGIC A run with many nodes can wait while a run with fewer nodes below it has its nodes.
+-- MAGIC
+-- MAGIC A run can change between blue and gray more than one time. The query decides at each moment, from the
+-- MAGIC start order only. No record has the real start of a run, so the query can give a wait to the wrong run. The
+-- MAGIC count in the upper plot is correct at each moment.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4 chart. The wait that v_job_holds takes out
+-- MAGIC %python
+-- MAGIC # day: 'YYYY-MM-DD'. None: the chart picks the time with the largest count above the reservation.
+-- MAGIC wait_chart(day=None)
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### A4b. Wait time taken out of the job runs
 -- MAGIC The time that `v_job_holds` removed from the job runs, per month of the run start and for all months.
 -- MAGIC - `runs_with_wait`: the runs that lost time.
@@ -2100,6 +3158,23 @@ SELECT COALESCE(CAST(to_date(mon) AS STRING), 'all months')                     
 FROM j
 GROUP BY ROLLUP(mon)
 ORDER BY 1
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A4b chart. The wait per month, and the pool before and after
+-- MAGIC The left plot has one bar for each month of the run start. Blue is the GPU-hours that the job runs keep. Gray
+-- MAGIC is the wait that `v_job_holds` takes out. The label gives the wait and its part of the counted GPU-hours.
+-- MAGIC
+-- MAGIC The right plot has one value for each day: the largest count of nodes at one moment, for jobs and notebooks
+-- MAGIC together. The gray bars are the count before the correction. The dark line is the count after it. A7b
+-- MAGIC gives the same value as `peak_nodes`. The dark line stays at or below the reservation.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A4b chart. The wait per month, and the pool before and after
+-- MAGIC %python
+-- MAGIC wait_totals_chart()
 
 -- COMMAND ----------
 
@@ -2209,6 +3284,23 @@ ORDER BY month DESC, dbus DESC
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A5a chart. GPU-hours per policy per month
+-- MAGIC One bar for each month, by the start of the run or the hold. The colors are the six policies with the most
+-- MAGIC GPU-hours. A policy has the name of its use case when N4 found one. The DBUs are these GPU-hours multiplied
+-- MAGIC by `dbus_per_gpu_hour`, so the shape is the same.
+-- MAGIC
+-- MAGIC The light bar behind each month is the reservation of that month. The label gives the attributed GPU-hours
+-- MAGIC and their part of the reservation.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A5a chart. GPU-hours per policy per month
+-- MAGIC %python
+-- MAGIC months_chart('policy')
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ## A6. GPU-hours and DBUs per team per month
 -- MAGIC A5 by team instead of policy. `team_basis` says how the team was decided (A4); a NULL team is a unit whose
 -- MAGIC policy and user don't pin one team down.
@@ -2230,6 +3322,18 @@ FROM v_attributed a
 CROSS JOIN v_params p
 GROUP BY 1, 2, 3
 ORDER BY month DESC, gpu_hours DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A6 chart. GPU-hours per team per month
+-- MAGIC The same chart as A5a, by team. '(no team)' has the units whose policy and user do not give one team.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A6 chart. GPU-hours per team per month
+-- MAGIC %python
+-- MAGIC months_chart('team')
 
 -- COMMAND ----------
 
@@ -2377,6 +3481,31 @@ GROUP BY 1, 2, 3
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A7 chart. The units of one day, and its peak
+-- MAGIC The chart shows one day of `v_unit_intervals`, and the peak that `v_daily_peaks` has for it. It picks the
+-- MAGIC day with the highest pool peak. To see a different day, set `day`. To color the units by team or by use
+-- MAGIC case, set `color_by`.
+-- MAGIC
+-- MAGIC The upper plot is the count of nodes that the units hold at each moment. The dot is the peak of the day.
+-- MAGIC
+-- MAGIC The lower plot has the units of the day. A unit is on one lane for each of its nodes, from its start to its
+-- MAGIC end. The count at a moment is the number of lanes that have a bar at that moment. The line at the peak goes
+-- MAGIC through as many bars as the peak has nodes.
+-- MAGIC
+-- MAGIC A lane is not a real node. The data does not say which node a unit had. The chart puts each unit on the
+-- MAGIC lowest lanes that are free.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7 chart. The units of one day, and its peak
+-- MAGIC %python
+-- MAGIC # day: 'YYYY-MM-DD'. None: the chart picks the day with the highest pool peak.
+-- MAGIC # color_by: 'workload', 'team' or 'use_case'.
+-- MAGIC day_chart(day=None, color_by='workload')
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### A7b. Pool: peak nodes per day
 -- MAGIC `peak_nodes` of `reserved_nodes` (= `reserved_gpus` / `nb_gpus`). `peak_job_nodes` and `peak_nb_nodes` are each
 -- MAGIC workload's own peak, not its part of the pool's peak. `over_cap` must be false on every day, because
@@ -2403,6 +3532,20 @@ ORDER BY d.day DESC
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A7b chart. Pool: peak nodes per day
+-- MAGIC One bar for each day, in three plots. The upper plot is `peak_nodes`: the most nodes that jobs and notebooks
+-- MAGIC held together at one moment of the day. The two lower plots are the peak of each workload alone. Those two
+-- MAGIC peaks can be at different moments of the day, so they do not add up to the upper plot.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7b chart. Pool: peak nodes per day
+-- MAGIC %python
+-- MAGIC pool_peaks_chart()
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### A7c. Use case: peak nodes per day
 -- MAGIC Days a use case held nothing are left out. '(unknown)' is every unit with no use case (A7a).
 
@@ -2413,6 +3556,19 @@ SELECT day, key AS use_case, peak_nodes, peak_at
 FROM v_daily_peaks
 WHERE dim = 'use_case' AND peak_nodes > 0
 ORDER BY day DESC, peak_nodes DESC, use_case
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A7c chart. Use case: peak nodes per day
+-- MAGIC One row for each use case and one column for each day. A darker square is a higher peak. A day with no
+-- MAGIC square has no node. The label of a row gives the highest peak of the use case.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7c chart. Use case: peak nodes per day
+-- MAGIC %python
+-- MAGIC peaks_chart('use_case')
 
 -- COMMAND ----------
 
@@ -2431,6 +3587,18 @@ ORDER BY day DESC, peak_nodes DESC, identity
 -- COMMAND ----------
 
 -- MAGIC %md
+-- MAGIC ### A7d chart. User: peak nodes per day
+-- MAGIC The same chart as A7c, by user.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7d chart. User: peak nodes per day
+-- MAGIC %python
+-- MAGIC peaks_chart('identity')
+
+-- COMMAND ----------
+
+-- MAGIC %md
 -- MAGIC ### A7e. Team: peak nodes per day
 
 -- COMMAND ----------
@@ -2440,6 +3608,18 @@ SELECT day, key AS team, peak_nodes, peak_at
 FROM v_daily_peaks
 WHERE dim = 'team' AND peak_nodes > 0
 ORDER BY day DESC, peak_nodes DESC, team
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A7e chart. Team: peak nodes per day
+-- MAGIC The same chart as A7c, by team.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7e chart. Team: peak nodes per day
+-- MAGIC %python
+-- MAGIC peaks_chart('team')
 
 -- COMMAND ----------
 
@@ -2463,6 +3643,19 @@ FROM v_unit_intervals u
 CROSS JOIN v_params p
 GROUP BY 1, 2, 3
 ORDER BY month DESC, gpu_hours DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### A7f chart. GPU-hours per use case per month
+-- MAGIC The same chart as A5a, by use case. '(no use case)' has the units whose policy and user do not give one
+-- MAGIC use case.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,A7f chart. GPU-hours per use case per month
+-- MAGIC %python
+-- MAGIC months_chart('use_case')
 
 -- COMMAND ----------
 
@@ -2763,6 +3956,23 @@ LEFT JOIN (
 ) j USING (usage_date)
 GROUP BY 1
 ORDER BY 1 DESC
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### B1b chart. The bill and the attributed GPU-hours
+-- MAGIC The bar at the top is the whole window. Its full length is the GPU-hours that the reserved bill pays for.
+-- MAGIC Blue is the part that the job runs held. Orange is the part that the notebook holds held. Gray is capacity
+-- MAGIC that no unit held.
+-- MAGIC
+-- MAGIC The lower plot has one bar for each week. The light bar is the bill of the week. If the blue and orange bar
+-- MAGIC goes above the light bar, the notebook counts more than the bill paid for.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,B1b chart. The bill and the attributed GPU-hours
+-- MAGIC %python
+-- MAGIC bill_chart()
 
 -- COMMAND ----------
 
