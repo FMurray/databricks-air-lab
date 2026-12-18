@@ -5,9 +5,14 @@
 # ///
 """Deploy this repo's workspace notebooks and the AIR GPU usage dashboard with the Databricks SDK.
 
-    uv run bundles/workspace-notebooks/deploy.py deploy   -p <profile> --var warehouse_id=<id>
+    uv run bundles/workspace-notebooks/deploy.py deploy   -p <profile> --var warehouse_id=<id> \
+                                                          --var catalog=<catalog> --var schema=<schema>
     uv run bundles/workspace-notebooks/deploy.py validate -p <profile> --var warehouse_id=<id>
     uv run bundles/workspace-notebooks/deploy.py remove   -p <profile> [--yes]
+
+`catalog` and `schema` are the scratch schema that the notebook reserved_gpu_attribution writes its tables to. The
+dashboard reads those tables. deploy puts the two values in the dashboard as the defaults of its Catalog and Schema
+parameters. Without them, the dashboard keeps the placeholder defaults: set the parameters on the dashboard.
 
 The same commands and flags as the bundle (`--var name=value` or BUNDLE_VAR_<name>; `destroy` = `remove`), read
 from the same databricks.yml, so `databricks bundle deploy` and this script deploy the same thing. No Databricks CLI
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import os
 import re
 import subprocess
@@ -36,6 +42,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "databricks.yml"
+# Bundle variables that set the default of the dashboard's dataset parameter with the same keyword.
+DASHBOARD_PARAMS = ("catalog", "schema")
 # Extension -> (first line that marks a source-format notebook, notebook language)
 HEADERS = {".py": ("# Databricks notebook source", "PYTHON"), ".sql": ("-- Databricks notebook source", "SQL"),
            ".scala": ("// Databricks notebook source", "SCALA"), ".r": ("# Databricks notebook source", "R")}
@@ -64,6 +72,7 @@ class DashboardSpec:
     parent_path: str        # without /Workspace
     warehouse_id: str | None
     embed_credentials: bool
+    params: tuple[tuple[str, str], ...] = ()   # dataset parameter defaults to set: (keyword, value)
 
     @property
     def path(self) -> str:
@@ -189,8 +198,21 @@ def build_plan(cfg: dict, user: str, cli_vars: dict[str, str], target: str = "us
         dashboards.append(DashboardSpec(
             key=key, display_name=interpolate(d["display_name"], ctx), file=(bundle_dir / d["file_path"]).resolve(),
             parent_path=ws_path(interpolate(d.get("parent_path") or f"/Workspace/Users/{user}", ctx)),
-            warehouse_id=warehouse or None, embed_credentials=bool(d.get("embed_credentials", False))))
+            warehouse_id=warehouse or None, embed_credentials=bool(d.get("embed_credentials", False)),
+            params=tuple((k, ctx[f"var.{k}"]) for k in DASHBOARD_PARAMS if f"var.{k}" in ctx)))
     return Plan(user, root, sorted(set(sync_dirs)), uploads, dashboards)
+
+
+def with_parameter_defaults(serialized: str, values: dict[str, str]) -> str:
+    """The dashboard JSON with the default of each dataset parameter in `values` (keyword -> value) replaced."""
+    if not values:
+        return serialized
+    dash = json.loads(serialized)
+    for ds in dash.get("datasets", []):
+        for p in ds.get("parameters", []):
+            if p.get("keyword") in values:
+                p["defaultSelection"]["values"]["values"] = [{"value": values[p["keyword"]]}]
+    return json.dumps(dash, indent=2) + "\n"
 
 
 # ---------------------------------------------------------------------------------------------- workspace calls
@@ -252,7 +274,8 @@ def deploy(w, plan: Plan) -> list[str]:
         if not d.warehouse_id:
             out.append(f"Dashboard {d.display_name!r} skipped: pass --var warehouse_id=<id>")
             continue
-        body = Dashboard(display_name=d.display_name, serialized_dashboard=d.file.read_text(),
+        body = Dashboard(display_name=d.display_name,
+                         serialized_dashboard=with_parameter_defaults(d.file.read_text(), dict(d.params)),
                          warehouse_id=d.warehouse_id)
         did = dashboard_id(w, d)
         if did:
@@ -262,6 +285,11 @@ def deploy(w, plan: Plan) -> list[str]:
             did = w.lakeview.create(body).dashboard_id
         w.lakeview.publish(did, embed_credentials=d.embed_credentials, warehouse_id=d.warehouse_id)
         out.append(f"Dashboard published: {w.config.host.rstrip('/')}/dashboardsv3/{did}/published")
+        missing = [k for k in DASHBOARD_PARAMS if k not in dict(d.params)]
+        if missing:
+            out.append("  The dashboard reads the tables of the notebook reserved_gpu_attribution. Pass "
+                       + " ".join(f"--var {k}=<{k}>" for k in missing)
+                       + " (its scratch schema), or set the Catalog and Schema parameters on the dashboard.")
     return out
 
 
@@ -273,7 +301,10 @@ def validate(w, plan: Plan) -> list[str]:
     for d in plan.dashboards:
         state = "updated" if dashboard_id(w, d) else "created"
         warehouse = d.warehouse_id or "NOT SET (deploy skips it: pass --var warehouse_id=<id>)"
+        params = dict(d.params)
+        tables = ".".join(params.get(k) or f"NOT SET (pass --var {k}=<{k}>)" for k in DASHBOARD_PARAMS)
         out += [f"dashboard: /Workspace{d.path} (would be {state} and published)", f"  warehouse: {warehouse}",
+                f"  reads the notebook's tables in: {tables}",
                 f"  embed_credentials: {str(d.embed_credentials).lower()}"]
     return out
 

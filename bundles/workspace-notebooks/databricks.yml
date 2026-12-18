@@ -1,7 +1,8 @@
 # Workspace notebooks + AIR GPU usage dashboard: copy this repo's workspace-side notebooks into your own workspace
 # folder, and create (and publish) the dashboard next to it.
 #
-#   uv run bundles/workspace-notebooks/deploy.py deploy -p <profile> --var warehouse_id=<id>
+#   uv run bundles/workspace-notebooks/deploy.py deploy -p <profile> --var warehouse_id=<id> \
+#                                                        --var catalog=<catalog> --var schema=<schema>
 #
 # deploy.py (Databricks SDK, no CLI needed) reads this file; `databricks bundle deploy` from this directory, with
 # the same flags, deploys the same thing. Notebooks land under /Workspace/Users/<you>/databricks-air-lab/, mirroring
@@ -21,6 +22,16 @@ variables:
     description: >-
       ID of the SQL warehouse the dashboard runs on (serverless recommended). deploy.py skips the dashboard
       without it; `databricks bundle deploy` requires it.
+  catalog:
+    description: >-
+      Catalog of the scratch schema that the notebook reserved_gpu_attribution writes its v_* tables to. The
+      dashboard reads those tables. deploy.py makes it the default of the dashboard's Catalog parameter.
+      `databricks bundle deploy` does not: set the parameter on the dashboard.
+    default: ""
+  schema:
+    description: >-
+      The scratch schema of the notebook. deploy.py makes it the default of the dashboard's Schema parameter.
+    default: ""
 
 workspace:
   # Where the notebooks go; change it here to deploy elsewhere. Spelled out rather than `~/...`:
@@ -44,13 +55,13 @@ resources:
   dashboards:
     air_gpu_usage:
       display_name: AIR GPU usage
-      # Built from utils/billing/air_gpu_usage.sql by build_dashboard.py.
+      # Built from utils/billing/reserved_gpu_dashboard.sql by build_dashboard.py.
       file_path: ./src/air_gpu_usage.lvdash.json
       warehouse_id: ${var.warehouse_id}
       # Next to your user folder rather than inside databricks-air-lab/, which `deploy.py remove` deletes whole.
       parent_path: /Workspace/Users/${workspace.current_user.userName}
-      # Viewers query with their own credentials, so each needs SELECT on the system tables. Embedding the
-      # publisher's credentials would show account-wide billing and audit data to anyone it's shared with.
+      # Viewers query with their own credentials, so each needs SELECT on the notebook's scratch schema.
+      # Embedding the publisher's credentials would show the attribution tables to anyone it's shared with.
       embed_credentials: false
 
 targets:

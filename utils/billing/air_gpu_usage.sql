@@ -1,7 +1,9 @@
 -- AIR GPU-hours per day, by capacity (reserved / on-demand), accelerator, workload shape and usage policy.
 --
--- The dataset behind the AIR GPU usage dashboard: bundles/workspace-notebooks/build_dashboard.py copies this file
--- into the dashboard JSON (edit here, then rebuild). It also runs as is in the SQL editor, which prompts for the
+-- This query does not feed the AIR GPU usage dashboard now. The dashboard reads the tables of the notebook
+-- reserved_gpu_attribution.sql (see reserved_gpu_dashboard.sql). This query stays for a look at all AIR usage,
+-- on-demand included, straight from the system tables. It does not remove the time that a job run waits for a
+-- node, so reserved job GPU-hours can be too high here. It runs as is in the SQL editor, which prompts for the
 -- named parameters.
 --
 -- One row per (day, workspace, workload, capacity, accelerator, shape, policy, and how each was found).

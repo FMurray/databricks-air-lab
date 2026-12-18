@@ -3,8 +3,9 @@
     uv run --with databricks-sdk --with pyyaml python bundles/workspace-notebooks/tests/test_deploy_offline.py
     DATABRICKS_CLI=/path/to/databricks uv run --with databricks-sdk --with pyyaml python .../test_deploy_offline.py
 
-- Dashboard: the committed dashboard JSON matches a fresh build from utils/billing/air_gpu_usage.sql, its parameters
-  match the SQL's, and every widget field is a dataset column. Needs nothing installed.
+- Dashboard: the committed dashboard JSON matches a fresh build from utils/billing/reserved_gpu_dashboard.sql, the
+  parameters of each dataset match its SQL, and every widget field is a column of the widget's dataset. Needs
+  nothing installed.
 - DeployScript: runs deploy.py (validate, deploy twice, remove) against an in-memory fake of the workspace and
   Lakeview APIs, then checks what landed where. Needs databricks-sdk and pyyaml (skipped without them).
 - BundleCLI: runs a real `databricks bundle validate` / `deploy` from the same databricks.yml against the same fake
@@ -257,21 +258,35 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(committed, build.render(), "dashboard JSON is stale: run build_dashboard.py")
 
     def test_parameters_match_sql(self) -> None:
-        sql = build.SQL.read_text()
-        used = set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", sql))
         declared = {k for k, *_ in build.PARAMS}
-        self.assertEqual(used, declared)
+        sets = build.datasets()
+        self.assertEqual(set(sets), set(build.COLUMNS))
+        for name, (_, sql) in sets.items():
+            used = set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", sql))
+            self.assertEqual(used, declared, name)
+            # every table is one of the notebook's stage tables, read through the two parameters
+            tables = re.findall(r"IDENTIFIER\(:catalog \|\| '\.' \|\| :schema \|\| '\.(\w+)'\)", sql)
+            self.assertTrue(tables and all(t.startswith("v_") for t in tables), name)
+            self.assertNotIn("system.", sql, name)
+
+    def test_columns_match_sql(self) -> None:
+        # the final SELECT of each dataset: its `AS name` aliases, in order
+        for name, (_, sql) in build.datasets().items():
+            final = ("\n" + sql).rsplit("\nSELECT\n", 1)[1].split("\nFROM ", 1)[0]
+            self.assertEqual(re.findall(r"\bAS (\w+),?$", final, re.M), build.COLUMNS[name], name)
 
     def test_widgets_reference_dataset_columns(self) -> None:
         d = build.build()
-        # the final SELECT's output columns: `AS name` aliases plus bare column names
-        final = build.SQL.read_text().rsplit("\nSELECT\n", 1)[1].split("\nFROM unit_days")[0]
-        cols = set(re.findall(r"\bAS (\w+)\s*,?\s*$", final, re.M)) | set(re.findall(r"^\s+(\w+),$", final, re.M))
+        names = [item["widget"]["name"] for page in d["pages"] for item in page["layout"]]
+        self.assertEqual(len(names), len(set(names)), "widget names must be unique")
         for page in d["pages"]:
             for item in page["layout"]:
                 for q in item["widget"].get("queries", []):
-                    for f in q["query"].get("fields", []):
-                        for ref in re.findall(r"`(\w+)`", f["expression"]):
+                    cols = build.COLUMNS[q["query"]["datasetName"]]
+                    exprs = [f["expression"] for f in q["query"].get("fields", [])]
+                    exprs += [f["expression"] for f in q["query"].get("filters", [])]
+                    for expr in exprs:
+                        for ref in re.findall(r"`(\w+)`", expr):
                             if ref != "associative_filter_predicate_group":
                                 self.assertIn(ref, cols, f"{item['widget']['name']}: no column {ref}")
                 pos = item["position"]   # widgets stay on the 6-column grid
@@ -304,6 +319,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(files.get("utils/billing/reserved_gpu_attribution"), ("NOTEBOOK", "SQL"))
         self.assertEqual(files.get("utils/billing/air_sessions_probe"), ("NOTEBOOK", "PYTHON"))
         self.assertEqual(files.get("utils/billing/air_gpu_usage.sql"), ("FILE", None))
+        self.assertEqual(files.get("utils/billing/reserved_gpu_dashboard.sql"), ("FILE", None))
         self.assertEqual(files.get("utils/billing/queries.py"), ("FILE", None))
         # Only the listed folder, nothing gitignored, no bundle config.
         self.assertTrue(all(p.startswith("utils/billing/") for p in files), sorted(files))
@@ -381,6 +397,22 @@ class DeployScript(Offline):
         self.assertEqual(code, 200)
         self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}")
         self.assertEqual([x["dashboard_id"] for x in self.ws.active()], [d["dashboard_id"]])
+
+    def test_catalog_and_schema_become_parameter_defaults(self) -> None:
+        def defaults() -> set[tuple[str, str]]:
+            dash = json.loads(self.ws.active()[0]["serialized_dashboard"])
+            return {(p["keyword"], p["defaultSelection"]["values"]["values"][0]["value"])
+                    for ds in dash["datasets"] for p in ds["parameters"]}
+
+        out = self.ok("validate", "--var", "catalog=cat1", "--var", "schema=sch1")
+        self.assertIn("reads the notebook's tables in: cat1.sch1", out)
+        out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}", "--var", "catalog=cat1", "--var", "schema=sch1")
+        self.assertNotIn("--var catalog", out)
+        self.assertEqual(defaults(), {("catalog", "cat1"), ("schema", "sch1")})
+        # Without the two variables the placeholder defaults stay, and deploy says how to set them.
+        out = self.ok("deploy", "--var", f"warehouse_id={WAREHOUSE}")
+        self.assertIn("--var catalog=<catalog> --var schema=<schema>", out)
+        self.assertEqual(defaults(), {(k, v) for k, _, _, v in build.PARAMS})
 
     def test_bad_variable(self) -> None:
         r = self.run_script("validate", "--var", "nope=1")
